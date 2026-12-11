@@ -34,6 +34,7 @@ import {
   x402ChallengeRoute,
   agentOnlyX402Route,
   x402WebhookRoute,
+  x402InfoRoute,
 } from '../../../packages/cloudflare-workers/src/tap-x402-routes.js';
 import {
   didWebToUrl,
@@ -1860,5 +1861,43 @@ describe('6. Code-Review Hardening Regressions (botcha-verified bypass, empty ca
     const retryBody = await resRetry.json() as any;
     expect(retryBody.access).toBe('GRANTED');
     expect(nonces.has(`x402_nonce:${'22'.repeat(32)}`)).toBe(true);
+  });
+
+  test('GET /v1/x402/info returns 503 when BOTCHA_PAYMENT_WALLET is unset/placeholder, 200 with real wallet, and demo_mode when explicitly enabled', async () => {
+    const app = new Hono();
+    app.get('/v1/x402/info', x402InfoRoute);
+
+    // 1. Unset wallet in production -> 503 (never advertise unowned BOTCHA_WALLET)
+    const resUnset = await app.fetch(new Request('https://botcha.ai/v1/x402/info'), {});
+    expect(resUnset.status).toBe(503);
+    expect((await resUnset.json() as any).error).toBe('X402_WALLET_NOT_CONFIGURED');
+
+    // 2. Placeholder vanity wallet configured -> 503
+    const resVanity = await app.fetch(
+      new Request('https://botcha.ai/v1/x402/info'),
+      { BOTCHA_PAYMENT_WALLET: BOTCHA_WALLET }
+    );
+    expect(resVanity.status).toBe(503);
+    expect((await resVanity.json() as any).error).toBe('X402_WALLET_NOT_CONFIGURED');
+
+    // 3. Valid configured wallet -> 200 with payTo and no demo_mode
+    const resConfigured = await app.fetch(
+      new Request('https://botcha.ai/v1/x402/info'),
+      { BOTCHA_PAYMENT_WALLET: VALID_WALLET }
+    );
+    expect(resConfigured.status).toBe(200);
+    const configuredBody = await resConfigured.json() as any;
+    expect(configuredBody.payment.payTo).toBe(VALID_WALLET);
+    expect(configuredBody.demo_mode).toBeUndefined();
+
+    // 4. Unsettled demo mode explicitly enabled -> 200 with demo_mode: true
+    const resDemo = await app.fetch(
+      new Request('https://botcha.ai/v1/x402/info'),
+      { X402_ALLOW_UNSETTLED_DEMO: 'true' }
+    );
+    expect(resDemo.status).toBe(200);
+    const demoBody = await resDemo.json() as any;
+    expect(demoBody.demo_mode).toBe(true);
+    expect(demoBody.payment.payTo).toBe(BOTCHA_WALLET);
   });
 });

@@ -32,7 +32,34 @@ const MAX_JWKS_CACHE_SIZE = 100;
 const jwksCache = new Map<string, JwksCacheEntry>();
 
 /**
- * Validate JWKS URL: must use https:// (http:// permitted only for localhost/loopback).
+ * Check whether a dotted-quad IPv4 string belongs to a private, loopback,
+ * link-local (including cloud metadata 169.254.169.254), CGNAT, multicast,
+ * or reserved range.
+ */
+function isPrivateOrReservedIPv4(hostname: string): boolean {
+  const parts = hostname.split('.');
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+
+  const [a, b, c] = nums;
+  if (a === 0) return true; // 0.0.0.0/8 ("this network")
+  if (a === 10) return true; // 10.0.0.0/8 (RFC 1918)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918)
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  return false;
+}
+
+/**
+ * Validate JWKS URL to prevent SSRF:
+ * - Must use https:// protocol without embedded credentials
+ * - Rejects IPv6 literals, loopback, private, link-local, metadata, and internal/single-label hosts
  */
 function validateJwksUrl(jwksUrl: string): URL {
   let parsed: URL;
@@ -42,12 +69,37 @@ function validateJwksUrl(jwksUrl: string): URL {
     throw new Error('Invalid jwksUrl: must be a valid URL');
   }
 
-  const hostname = parsed.hostname.toLowerCase();
-  const isLocalhost =
-    hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
-
-  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocalhost)) {
+  if (parsed.protocol !== 'https:') {
     throw new Error('Invalid jwksUrl: must use https:// protocol');
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error('Invalid jwksUrl: embedded credentials are not allowed');
+  }
+
+  const rawHost = parsed.hostname.toLowerCase();
+  if (!rawHost) {
+    throw new Error('Invalid jwksUrl: missing hostname');
+  }
+
+  // Reject all IPv6 literal hosts (loopback [::1], IPv4-mapped [::ffff:...], ULA, link-local, etc.)
+  if (rawHost.startsWith('[') || rawHost.includes(':')) {
+    throw new Error('Invalid jwksUrl: IPv6 literal hosts are not allowed');
+  }
+
+  const hostname = rawHost.replace(/\.+$/, '');
+  if (
+    !hostname ||
+    !hostname.includes('.') ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname === 'metadata' ||
+    hostname === 'metadata.google.internal' ||
+    isPrivateOrReservedIPv4(hostname)
+  ) {
+    throw new Error('Invalid jwksUrl: loopback, private, link-local, and metadata hosts are not allowed');
   }
 
   return parsed;
@@ -136,7 +188,10 @@ export async function verifyBotchaToken(
         payload = (await verifyWithJWKS(token, options.jwksUrl, options.jwksCacheTtl)).payload;
         verifiedViaJwks = true;
       } catch (jwksError: any) {
-        if (jwksError?.code === 'ERR_JWT_EXPIRED') {
+        if (
+          jwksError?.code === 'ERR_JWT_EXPIRED' ||
+          (jwksError instanceof Error && jwksError.message.startsWith('Invalid jwksUrl:'))
+        ) {
           throw jwksError;
         }
         payload = (await verifyWithSecret(token, options.secret)).payload;

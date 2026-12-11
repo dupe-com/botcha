@@ -78,11 +78,15 @@ function getConfiguredWallet(env: any): string | null {
 }
 
 /**
- * Resolve BOTCHA wallet from env (for info/descriptor display; falls back to
- * placeholder only when unsettled demo mode is explicitly enabled).
+ * Resolve BOTCHA wallet from env: returns the validated BOTCHA_PAYMENT_WALLET,
+ * or falls back to the placeholder BOTCHA_WALLET only when unsettled demo mode
+ * is explicitly enabled (X402_ALLOW_UNSETTLED_DEMO='true').
  */
-function getWallet(env: any): string {
-  return getConfiguredWallet(env) || env?.BOTCHA_PAYMENT_WALLET || BOTCHA_WALLET;
+function getWallet(env: any): string | null {
+  const configured = getConfiguredWallet(env);
+  if (configured) return configured;
+  if (isUnsettledDemoAllowed(env)) return BOTCHA_WALLET;
+  return null;
 }
 
 function isUnsettledDemoAllowed(env: any): boolean {
@@ -368,9 +372,7 @@ export async function verifyPaymentRoute(c: Context): Promise<Response> {
 export async function x402ChallengeRoute(c: Context): Promise<Response> {
   try {
     const resource = '/v1/x402/challenge';
-    const configuredWallet = getConfiguredWallet(c.env);
-    const demoAllowed = isUnsettledDemoAllowed(c.env);
-    const wallet = configuredWallet || (demoAllowed ? getWallet(c.env) : null);
+    const wallet = getWallet(c.env);
 
     // Check for X-Payment header (payment proof from agent)
     const paymentHeader = c.req.header('x-payment');
@@ -565,8 +567,7 @@ export async function x402ChallengeRoute(c: Context): Promise<Response> {
  */
 export async function agentOnlyX402Route(c: Context): Promise<Response> {
   const resource = '/agent-only/x402';
-  const configuredWallet = getConfiguredWallet(c.env);
-  const wallet = configuredWallet || (isUnsettledDemoAllowed(c.env) ? getWallet(c.env) : null);
+  const wallet = getWallet(c.env);
 
   // ---- Step 1: BOTCHA Bearer token verification ----
   const authHeader = c.req.header('authorization');
@@ -846,13 +847,24 @@ export async function x402WebhookRoute(c: Context): Promise<Response> {
  * Agents can discover pricing, wallet, and supported networks.
  */
 export async function x402InfoRoute(c: Context): Promise<Response> {
+  const configuredWallet = getConfiguredWallet(c.env);
+  const demoMode = !configuredWallet && isUnsettledDemoAllowed(c.env);
   const wallet = getWallet(c.env);
+
+  if (!wallet) {
+    return c.json({
+      error: 'X402_WALLET_NOT_CONFIGURED',
+      message: 'x402 payments are not configured on this server (BOTCHA_PAYMENT_WALLET not set).',
+    }, 503);
+  }
+
   const baseUrl = new URL(c.req.url).origin;
 
   return c.json({
     name: 'BOTCHA x402 Payment Gateway',
     version: '1.0',
     description: 'Pay USDC on Base to receive a BOTCHA verified agent token, or to access x402-gated resources.',
+    ...(demoMode ? { demo_mode: true } : {}),
 
     pricing: {
       verification_token: {
@@ -892,7 +904,9 @@ export async function x402InfoRoute(c: Context): Promise<Response> {
       confirmation_header: 'X-Payment-Response',
       spec: 'https://x402.org',
     },
-    verification_mode: 'cryptographic-signature-check + nonce replay protection',
+    verification_mode: demoMode
+      ? 'demo-unsettled (X402_ALLOW_UNSETTLED_DEMO=true; placeholder wallet — do not send real funds)'
+      : 'cryptographic-signature-check + nonce replay protection',
   });
 }
 

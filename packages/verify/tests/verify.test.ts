@@ -490,6 +490,47 @@ describe('verifyBotchaToken', () => {
       expect(result.error).toContain('https://');
     });
 
+    it('should reject loopback, private, link-local, metadata, IPv6-literal, and credentialed jwksUrl values (SSRF protection)', async () => {
+      const token = await createTestToken({
+        sub: 'challenge-123',
+        type: 'botcha-verified',
+        jti: 'jti-ssrf',
+        solveTime: 100,
+      });
+
+      const unsafeUrls = [
+        'http://localhost/.well-known/jwks',
+        'https://localhost/.well-known/jwks',
+        'https://sub.localhost/.well-known/jwks',
+        'https://127.0.0.1/.well-known/jwks',
+        'https://127.0.0.2/.well-known/jwks',
+        'https://10.0.0.1/.well-known/jwks',
+        'https://172.16.0.1/.well-known/jwks',
+        'https://192.168.1.1/.well-known/jwks',
+        'https://169.254.169.254/latest/meta-data/',
+        'https://metadata.google.internal/computeMetadata/v1/',
+        'https://intranet/.well-known/jwks',
+        'https://[::1]/.well-known/jwks',
+        'https://[::ffff:127.0.0.1]/.well-known/jwks',
+        'https://[fe80::1]/.well-known/jwks',
+        'https://user:pass@botcha.ai/.well-known/jwks',
+      ];
+
+      for (const jwksUrl of unsafeUrls) {
+        const jwksOnly = await verifyBotchaToken(token, { jwksUrl });
+        expect(jwksOnly.valid, `Expected jwksUrl ${jwksUrl} to be rejected`).toBe(false);
+        expect(jwksOnly.error).toContain('Invalid jwksUrl:');
+
+        // Dual-mode must also fail fast rather than silently ignoring an unsafe jwksUrl
+        const dualMode = await verifyBotchaToken(token, {
+          jwksUrl,
+          secret: TEST_SECRET,
+        });
+        expect(dualMode.valid, `Expected dual-mode jwksUrl ${jwksUrl} to be rejected`).toBe(false);
+        expect(dualMode.error).toContain('Invalid jwksUrl:');
+      }
+    });
+
     it('should fail closed when requireIp is true and client IP is missing or empty', async () => {
       const token = await createTestToken({
         sub: 'challenge-123',
