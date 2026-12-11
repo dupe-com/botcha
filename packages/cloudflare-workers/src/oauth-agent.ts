@@ -32,21 +32,64 @@ import { SignJWT } from 'jose';
 import { extractBearerToken, verifyToken, getSigningPublicKeyJWK, type ES256SigningKeyJWK } from './auth.js';
 import { validateAppSecret } from './apps.js';
 import { generateDeviceCode } from './dashboard/device-code.js';
+import { checkRateLimit, getClientIP } from './rate-limit.js';
 
 type KV = { get(k: string, t?: string): Promise<string | null>; put(k: string, v: string, o?: { expirationTtl?: number }): Promise<void>; delete(k: string): Promise<void> };
-type Bindings = { AGENTS: KV; CHALLENGES: KV; APPS?: KV; JWT_SECRET: string; JWT_SIGNING_KEY?: string };
+type Bindings = { AGENTS: KV; CHALLENGES: KV; APPS?: KV; RATE_LIMITS?: KV; JWT_SECRET: string; JWT_SIGNING_KEY?: string };
 
 const DEVICE_TTL_SEC = 600;    // 10 min for human to approve
 const REFRESH_TTL_SEC = 60 * 60 * 24 * 90; // 90 day refresh token
+const OAUTH_DEVICE_IP_LIMIT_PER_HOUR = 20;
+const OAUTH_DEVICE_AGENT_LIMIT_PER_HOUR = 10;
 
 // ============ STEP 1: Initiate device authorization ============
 
 export async function handleOAuthDevice(c: Context<{ Bindings: Bindings }>) {
+  // RFC 8628 device authorization is initiated by an unauthenticated agent;
+  // owner authentication is enforced at approval (/device, /v1/oauth/approve).
+  // Rate-limit by IP and target agent_id to prevent device-code / KV write spam.
+  if (c.env.RATE_LIMITS) {
+    const ip = getClientIP(c.req.raw);
+    const ipLimit = await checkRateLimit(
+      c.env.RATE_LIMITS as any,
+      `oauth-device-ip:${ip}`,
+      OAUTH_DEVICE_IP_LIMIT_PER_HOUR
+    );
+    if (!ipLimit.allowed) {
+      return c.json(
+        {
+          error: 'slow_down',
+          error_description: 'Too many device authorization requests from this IP. Try again later.',
+          retry_after: ipLimit.retryAfter,
+        },
+        429
+      );
+    }
+  }
+
   const body = await c.req.json().catch(() => ({})) as any;
   const { agent_id, app_id } = body ?? {};
 
   if (typeof agent_id !== 'string' || !agent_id.trim() || typeof app_id !== 'string' || !app_id.trim()) {
     return c.json({ error: 'invalid_request', error_description: 'agent_id and app_id are required' }, 400);
+  }
+
+  if (c.env.RATE_LIMITS) {
+    const agentLimit = await checkRateLimit(
+      c.env.RATE_LIMITS as any,
+      `oauth-device-agent:${agent_id}`,
+      OAUTH_DEVICE_AGENT_LIMIT_PER_HOUR
+    );
+    if (!agentLimit.allowed) {
+      return c.json(
+        {
+          error: 'slow_down',
+          error_description: 'Too many device authorization requests for this agent. Try again later.',
+          retry_after: agentLimit.retryAfter,
+        },
+        429
+      );
+    }
   }
 
   // Verify agent exists and belongs to app

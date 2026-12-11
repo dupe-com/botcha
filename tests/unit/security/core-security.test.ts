@@ -811,6 +811,61 @@ describe('3. OAuth Device Flow Takeover & Revocation (oauth-agent.ts)', () => {
     expect(refRes.status).toBe(401);
     expect((await refRes.json() as any).error).toBe('TOKEN_REVOKED');
   });
+
+  test('POST /v1/oauth/device enforces per-agent and per-IP rate limiting against device-code spam', async () => {
+    const env = makeEnv();
+    const app1 = await seedVerifiedApp(env.APPS, 'ratelimit-oauth@example.com');
+    const agent = (await createAgent(env.AGENTS as any, app1.app_id, { name: 'RateLimitedAgent' }))!;
+
+    const oauthApp = new Hono<{ Bindings: typeof env }>();
+    oauthApp.post('/v1/oauth/device', handleOAuthDevice as any);
+
+    // Exhaust per-agent limit (10/hr) across distinct IPs
+    for (let i = 0; i < 10; i++) {
+      const r = await oauthApp.fetch(
+        new Request('https://botcha.ai/v1/oauth/device', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': `198.51.100.${i + 1}` },
+          body: JSON.stringify({ agent_id: agent.agent_id, app_id: app1.app_id }),
+        }),
+        env
+      );
+      expect(r.status).toBe(200);
+    }
+    const agentBlocked = await oauthApp.fetch(
+      new Request('https://botcha.ai/v1/oauth/device', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.99' },
+        body: JSON.stringify({ agent_id: agent.agent_id, app_id: app1.app_id }),
+      }),
+      env
+    );
+    expect(agentBlocked.status).toBe(429);
+    expect((await agentBlocked.json() as any).error).toBe('slow_down');
+
+    // Exhaust per-IP limit (20/hr) even with invalid/random agent_ids
+    for (let i = 0; i < 20; i++) {
+      const r = await oauthApp.fetch(
+        new Request('https://botcha.ai/v1/oauth/device', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.77' },
+          body: JSON.stringify({ agent_id: `agent_missing_${i}`, app_id: app1.app_id }),
+        }),
+        env
+      );
+      expect(r.status).toBe(404);
+    }
+    const ipBlocked = await oauthApp.fetch(
+      new Request('https://botcha.ai/v1/oauth/device', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.77' },
+        body: JSON.stringify({ agent_id: 'agent_missing_final', app_id: app1.app_id }),
+      }),
+      env
+    );
+    expect(ipBlocked.status).toBe(429);
+    expect((await ipBlocked.json() as any).error).toBe('slow_down');
+  });
 });
 
 // ============================================================================
