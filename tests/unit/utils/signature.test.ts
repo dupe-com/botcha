@@ -162,6 +162,8 @@ describe('Signature Utils', () => {
         'https://192.168.1.1/internal',
         'https://[::1]/directory',
         'https://metadata.google.internal/computeMetadata/v1/',
+        'https://localhost./directory',
+        'https://metadata.google.internal./computeMetadata/v1/',
         'https://user:pass@openai.com/directory',
       ];
 

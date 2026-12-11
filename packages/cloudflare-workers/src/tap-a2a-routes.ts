@@ -21,6 +21,7 @@ import { getTAPAgent } from './tap-agents.js';
 import { validateExternalUrl } from './safe-fetch.js';
 import {
   getBotchaAgentCard,
+  normalizeAgentUrl,
   attestCard,
   verifyCard,
   getCardAttestation,
@@ -188,8 +189,9 @@ export async function attestCardRoute(c: Context) {
     }
 
     // Prevent cross-app spoofing of an agent_url already actively attested by another app
+    const normalizedCardUrl = normalizeAgentUrl(card.url);
     const existingForUrl = await listVerifiedCards(c.env.SESSIONS, {
-      agent_url: card.url,
+      agent_url: normalizedCardUrl,
       verified_only: true,
       limit: 10,
     });
@@ -475,8 +477,9 @@ export async function verifyAgentRoute(c: Context) {
 
     // Shorthand: agent_url lookup
     if (body.agent_url && !body.agent_card) {
+      const normalizedUrl = normalizeAgentUrl(body.agent_url);
       const cards = await listVerifiedCards(sessions, {
-        agent_url: body.agent_url,
+        agent_url: normalizedUrl,
         verified_only: true,
         limit: 1,
       });
@@ -571,8 +574,9 @@ export async function agentTrustLevelRoute(c: Context) {
       }, 400);
     }
 
+    const normalizedUrl = normalizeAgentUrl(agentUrl);
     const cards = await listVerifiedCards(sessions, {
-      agent_url: agentUrl,
+      agent_url: normalizedUrl,
       verified_only: true,
       limit: 1,
     });

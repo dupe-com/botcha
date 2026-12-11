@@ -54,31 +54,56 @@ export function isPrivateIPv4(hostname: string): boolean {
 }
 
 /**
- * Extract an embedded IPv4 address from IPv4-mapped IPv6 forms:
- * - `::ffff:127.0.0.1`
- * - `::ffff:7f00:1` (WHATWG URL canonical form!)
- * - `0:0:0:0:0:ffff:7f00:1`
+ * Parse an IPv6 address (without brackets or zone ID) into 8 16-bit integer hextets.
+ * Supports `::` compression and dotted-quad IPv4 tails (e.g., `::ffff:127.0.0.1`, `::127.0.0.1`).
+ * Returns `null` if the string is not a syntactically valid IPv6 literal.
  */
-function extractMappedIPv4(ipv6: string): string | null {
-  const lower = ipv6.toLowerCase();
-  const mappedMatch = lower.match(/^(?:::|(?:0+:){5})ffff:(.+)$/);
-  if (!mappedMatch) return null;
-  const tail = mappedMatch[1];
+function parseIPv6Hextets(ipv6: string): number[] | null {
+  let normalized = ipv6.toLowerCase();
+  if (!normalized) return null;
 
-  // Dotted-quad form: ::ffff:127.0.0.1
-  if (tail.includes('.')) {
-    return tail;
+  // Handle dotted-quad IPv4 tail (e.g. ::ffff:127.0.0.1, ::127.0.0.1, 64:ff9b:1::127.0.0.1)
+  if (normalized.includes('.')) {
+    const lastColon = normalized.lastIndexOf(':');
+    if (lastColon === -1) return null;
+    const prefix = normalized.slice(0, lastColon);
+    const ipv4Part = normalized.slice(lastColon + 1);
+    const octets = ipv4Part.split('.');
+    if (octets.length !== 4) return null;
+    const nums = octets.map((o) => (/^\d{1,3}$/.test(o) ? Number(o) : NaN));
+    if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+
+    const hi = ((nums[0] << 8) | nums[1]).toString(16);
+    const lo = ((nums[2] << 8) | nums[3]).toString(16);
+    normalized = `${prefix}:${hi}:${lo}`;
   }
 
-  // Canonical hex form: ::ffff:7f00:1 or ::ffff:7f00:0001
-  const hexParts = tail.split(':');
-  if (hexParts.length === 2 && /^[0-9a-f]{1,4}$/.test(hexParts[0]) && /^[0-9a-f]{1,4}$/.test(hexParts[1])) {
-    const hi = parseInt(hexParts[0], 16);
-    const lo = parseInt(hexParts[1], 16);
-    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  const dcParts = normalized.split('::');
+  if (dcParts.length > 2) return null;
+
+  const parseGroups = (part: string): number[] | null => {
+    if (part === '') return [];
+    const groups = part.split(':');
+    const out: number[] = [];
+    for (const group of groups) {
+      if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+      out.push(parseInt(group, 16));
+    }
+    return out;
+  };
+
+  if (dcParts.length === 2) {
+    const left = parseGroups(dcParts[0]);
+    const right = parseGroups(dcParts[1]);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    return [...left, ...new Array<number>(missing).fill(0), ...right];
   }
 
-  return null;
+  const groups = parseGroups(dcParts[0]);
+  if (!groups || groups.length !== 8) return null;
+  return groups;
 }
 
 export function isPrivateIPv6(hostname: string): boolean {
@@ -87,35 +112,46 @@ export function isPrivateIPv6(hostname: string): boolean {
 
   // Strip optional zone ID (e.g., fe80::1%eth0)
   const clean = h.split('%')[0];
+  const hextets = parseIPv6Hextets(clean);
+  // Fail closed on unparseable IPv6-like strings
+  if (!hextets) return true;
 
-  if (clean === '::' || clean === '::1') return true;
-  if (/^(?:0+:){7}0*1$/.test(clean) || /^(?:0+:){7}0+$/.test(clean)) return true;
+  const [h0, h1, h2, h3, h4, h5, h6, h7] = hextets;
 
-  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
-  const mapped = extractMappedIPv4(clean);
-  if (mapped !== null) {
-    // Reject private/reserved IPv4 or unparseable mapped tails conservatively
-    return !/^\d+\.\d+\.\d+\.\d+$/.test(mapped) || isPrivateIPv4(mapped);
-  }
-
-  // First hextet prefix checks
-  const firstGroup = clean.split(':')[0];
-  if (firstGroup) {
-    const val = parseInt(firstGroup, 16);
-    if (!Number.isNaN(val)) {
-      // fe80::/10 (link-local: fe80..febf)
-      if ((val & 0xffc0) === 0xfe80) return true;
-      // fc00::/7 (unique local: fc00..fdff)
-      if ((val & 0xfe00) === 0xfc00) return true;
-      // ff00::/8 (multicast)
-      if ((val & 0xff00) === 0xff00) return true;
-      // fec0::/10 (deprecated site-local)
-      if ((val & 0xffc0) === 0xfec0) return true;
+  // 0000::/16 — covers ::, ::1, IPv4-compatible (::0.0.0.0/96), IPv4-mapped (::ffff:0:0/96),
+  // and IPv4-translated SIIT (::ffff:0:0:0/96)
+  if (h0 === 0) {
+    // IPv4-mapped IPv6 (::ffff:0:0/96): validate the embedded IPv4 address
+    if (h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+      const embeddedIPv4 = `${(h6 >> 8) & 0xff}.${h6 & 0xff}.${(h7 >> 8) & 0xff}.${h7 & 0xff}`;
+      return isPrivateIPv4(embeddedIPv4);
     }
+    // Block all other 0000::/16 addresses (::, ::1, ::127.0.0.1, ::169.254.169.254, ::ffff:0:0:0/96, etc.)
+    return true;
   }
 
-  // Discard prefix (100::/64) & NAT64 well-known prefix (64:ff9b::/96)
-  if (clean.startsWith('100::') || clean.startsWith('64:ff9b::')) return true;
+  // NAT64 well-known prefix (64:ff9b::/96)
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return true;
+  // NAT64 local-use prefix (64:ff9b:1::/48)
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0x0001) return true;
+
+  // Discard-only prefix (100::/64)
+  if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+
+  // 6to4 prefix (2002::/16) — embeds arbitrary IPv4 in h1:h2
+  if (h0 === 0x2002) return true;
+
+  // Teredo (2001::/32) and Documentation (2001:db8::/32)
+  if (h0 === 0x2001 && (h1 === 0x0000 || h1 === 0x0db8)) return true;
+
+  // fe80::/10 (link-local: fe80..febf)
+  if ((h0 & 0xffc0) === 0xfe80) return true;
+  // fec0::/10 (deprecated site-local)
+  if ((h0 & 0xffc0) === 0xfec0) return true;
+  // fc00::/7 (unique local: fc00..fdff)
+  if ((h0 & 0xfe00) === 0xfc00) return true;
+  // ff00::/8 (multicast)
+  if ((h0 & 0xff00) === 0xff00) return true;
 
   return false;
 }
@@ -212,13 +248,18 @@ export async function safeFetch(
   }
 
   let signal = fetchInit.signal;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let controller: AbortController | undefined;
+  let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
 
   if (!signal && timeoutMs > 0) {
-    controller = new AbortController();
-    signal = controller.signal;
-    timer = setTimeout(() => controller!.abort(), timeoutMs);
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      // AbortSignal.timeout stays active across response body streaming (response.json()/text())
+      signal = AbortSignal.timeout(timeoutMs);
+    } else {
+      const controller = new AbortController();
+      signal = controller.signal;
+      fallbackTimer = setTimeout(() => controller.abort(), timeoutMs);
+      (fallbackTimer as { unref?: () => void }).unref?.();
+    }
   }
 
   try {
@@ -238,9 +279,10 @@ export async function safeFetch(
     }
 
     return response;
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
+  } catch (err) {
+    if (fallbackTimer !== undefined) {
+      clearTimeout(fallbackTimer);
     }
+    throw err;
   }
 }

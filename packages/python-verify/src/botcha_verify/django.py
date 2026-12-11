@@ -129,6 +129,8 @@ class BotchaVerifyMiddleware:
             return "/"
         has_trailing_slash = path.endswith("/") and len(path) > 1
         normalized = posixpath.normpath(path)
+        if normalized.startswith("//"):
+            normalized = "/" + normalized.lstrip("/")
         if has_trailing_slash and not normalized.endswith("/"):
             normalized += "/"
         return normalized

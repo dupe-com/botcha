@@ -56,7 +56,7 @@ jobs:
           // Collect all production KV namespace IDs so we can guarantee isolation
           const prodKvIds = new Set();
           for (const m of prodSection.matchAll(/\[\[kv_namespaces\]\][\s\S]*?id\s*=\s*"([^"]+)"/g)) {
-            prodKvIds.add(m[1]);
+            prodKvIds.add(m[1].toLowerCase());
           }
 
           // Substitute placeholder preview KV IDs from repository variables when provided
@@ -72,7 +72,7 @@ jobs:
 
           for (const [placeholder, value] of kvMappings) {
             if (value && value.trim()) {
-              const trimmed = value.trim();
+              const trimmed = value.trim().toLowerCase();
               if (!/^[a-f0-9]{32}$/i.test(trimmed)) {
                 console.error(`::error::Invalid KV namespace ID format for ${placeholder}`);
                 process.exit(1);
@@ -83,7 +83,7 @@ jobs:
 
           // Hard-fail if any [env.preview] KV binding points to a production KV namespace
           for (const m of previewSection.matchAll(/\[\[env\.preview\.kv_namespaces\]\][\s\S]*?id\s*=\s*"([^"]+)"/g)) {
-            if (prodKvIds.has(m[1])) {
+            if (prodKvIds.has(m[1].toLowerCase())) {
               console.error(`::error::Refusing preview deploy: [env.preview] KV ID ${m[1]} matches a production KV namespace.`);
               process.exit(1);
             }
@@ -169,7 +169,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           # wrangler prints the workers.dev URL in deploy output; capture it
-          URL=$(printf '%s' "$DEPLOY_OUTPUT" | grep -oE 'https://botcha-pr-[0-9]+\.[a-z0-9-]+\.workers\.dev' | head -1)
+          URL=$(printf '%s' "$DEPLOY_OUTPUT" | grep -oE 'https://botcha-pr-[0-9]+\.[a-z0-9-]+\.workers\.dev' | head -1 || true)
           if [ -z "$URL" ]; then
             # Fallback: construct from known account subdomain if wrangler output not captured
             URL="https://botcha-pr-${PR_NUMBER}.botchaai.workers.dev"

@@ -47,6 +47,8 @@ export function isAppManagementPath(path: string): boolean {
 export function isDashboardAuthedPath(path: string, method: string): boolean {
   // DELETE /v1/agents/:id — session cookie auth via requireDashboardAuth
   if (method === 'DELETE' && /^\/v1\/agents\/[^/]+$/.test(path)) return true;
+  // POST /v1/auth/agent-grant/:id/resolve — app-owner auth (X-App-Secret or botcha_session) handled in route
+  if (method === 'POST' && /^\/v1\/auth\/agent-grant\/[^/]+\/resolve$/.test(path)) return true;
   // /device — OAuth agent approval page
   if (path === '/device') return true;
   return false;

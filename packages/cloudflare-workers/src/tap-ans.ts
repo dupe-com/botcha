@@ -535,15 +535,22 @@ export async function saveANSRegistryEntry(
   kv: KVNamespace,
   entry: ANSRegistryEntry,
 ): Promise<void> {
-  const key = `ans_registry:${entry.domain}:${entry.label}`;
-  const ttlSeconds = Math.max(1, Math.floor((entry.expires_at - Date.now()) / 1000));
-  await kv.put(key, JSON.stringify(entry), { expirationTtl: ttlSeconds });
+  const domain = entry.domain.toLowerCase();
+  const label = entry.label.toLowerCase();
+  const normalizedEntry: ANSRegistryEntry = {
+    ...entry,
+    domain,
+    label,
+  };
+  const key = `ans_registry:${domain}:${label}`;
+  const ttlSeconds = Math.max(1, Math.floor((normalizedEntry.expires_at - Date.now()) / 1000));
+  await kv.put(key, JSON.stringify(normalizedEntry), { expirationTtl: ttlSeconds });
 
   // Also maintain a global index for listing
   const indexKey = 'ans_registry_index';
   const existingRaw = await kv.get(indexKey);
   const index: string[] = existingRaw ? JSON.parse(existingRaw) : [];
-  const entryKey = `${entry.domain}:${entry.label}`;
+  const entryKey = `${domain}:${label}`;
   if (!index.includes(entryKey)) {
     index.push(entryKey);
     await kv.put(indexKey, JSON.stringify(index));
@@ -558,7 +565,7 @@ export async function getANSRegistryEntry(
   domain: string,
   label: string,
 ): Promise<ANSRegistryEntry | null> {
-  const key = `ans_registry:${domain}:${label}`;
+  const key = `ans_registry:${domain.toLowerCase()}:${label.toLowerCase()}`;
   const raw = await kv.get(key);
   if (!raw) return null;
   return JSON.parse(raw) as ANSRegistryEntry;
@@ -578,7 +585,7 @@ export async function listANSRegistry(
 
   const index: string[] = JSON.parse(indexRaw);
   const limit = options?.limit ?? 100;
-  const domainFilter = options?.domain;
+  const domainFilter = options?.domain?.toLowerCase();
 
   const filtered = domainFilter
     ? index.filter(k => k.startsWith(`${domainFilter}:`))

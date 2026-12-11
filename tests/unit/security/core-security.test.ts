@@ -175,6 +175,33 @@ describe('1. SSRF Protection (safe-fetch.ts & webhooks.ts) and Webhook Auth', ()
     expect(validateWebhookUrl('https://hooks.example.com/botcha').valid).toBe(true);
   });
 
+  test('blocks IPv6 transition/embedded-IPv4 bypasses (IPv4-compatible, SIIT, NAT64 local, 6to4) while allowing public IPv6', async () => {
+    const blockedIPv6Urls = [
+      'https://[::127.0.0.1]/',
+      'https://[::169.254.169.254]/',
+      'https://[::ffff:0:127.0.0.1]/',
+      'https://[64:ff9b:1::127.0.0.1]/',
+      'https://[2002:7f00:1::]/',
+    ];
+
+    const fetchSpy = vi.fn();
+    globalThis.fetch = fetchSpy as any;
+
+    for (const url of blockedIPv6Urls) {
+      expect(validateExternalUrl(url).valid, `expected unsafe IPv6: ${url}`).toBe(false);
+      await expect(safeFetch(url)).rejects.toThrow(/SSRF_BLOCKED/);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Public IPv6 literal (Cloudflare 2606:4700:4700::1111) must still be allowed
+    expect(validateExternalUrl('https://[2606:4700:4700::1111]/').valid).toBe(true);
+
+    const mockOk = new Response(JSON.stringify({ ok: true }), { status: 200 });
+    globalThis.fetch = vi.fn().mockResolvedValue(mockOk) as any;
+    const res = await safeFetch('https://[2606:4700:4700::1111]/');
+    expect(res.status).toBe(200);
+  });
+
   test('safeFetch rejects 302 and 307 redirect responses and passes redirect: manual', async () => {
     for (const status of [301, 302, 307, 308]) {
       const cancelSpy = vi.fn().mockResolvedValue(undefined);
@@ -411,6 +438,64 @@ describe('2. Dashboard Auth Boundary (dashboard/auth.tsx)', () => {
     expect(resVerifyOk.status).toBe(200);
     const verifyBody = await resVerifyOk.json() as any;
     expect(verifyBody.session_token).toBeTruthy();
+
+    // Device-code flow: request challenge with valid app_secret
+    const resDevChallenge = await authApp.fetch(
+      new Request('https://botcha.ai/v1/auth/device-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ app_id: appData.app_id, app_secret: appData.app_secret }),
+      }),
+      env
+    );
+    expect(resDevChallenge.status).toBe(200);
+    const devChallenge = await resDevChallenge.json() as { challenge_id: string; problems: number[] };
+    const devAnswers = await Promise.all(devChallenge.problems.map(sha256First8));
+
+    // POST /v1/auth/device-code/verify WITHOUT app_secret -> 401
+    const resDevVerifyNoSecret = await authApp.fetch(
+      new Request('https://botcha.ai/v1/auth/device-code/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ challenge_id: devChallenge.challenge_id, answers: devAnswers }),
+      }),
+      env
+    );
+    expect(resDevVerifyNoSecret.status).toBe(401);
+
+    // POST /v1/auth/device-code/verify WITH wrong app_secret -> 401
+    const resDevVerifyWrongSecret = await authApp.fetch(
+      new Request('https://botcha.ai/v1/auth/device-code/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-App-Secret': 'sk_wrong_secret' },
+        body: JSON.stringify({ challenge_id: devChallenge.challenge_id, answers: devAnswers }),
+      }),
+      env
+    );
+    expect(resDevVerifyWrongSecret.status).toBe(401);
+
+    // Fresh device-code challenge verified WITH valid app_secret -> 200 + BOTCHA-XXXXXX code
+    const resDevChallenge2 = await authApp.fetch(
+      new Request('https://botcha.ai/v1/auth/device-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ app_id: appData.app_id, app_secret: appData.app_secret }),
+      }),
+      env
+    );
+    const devChallenge2 = await resDevChallenge2.json() as { challenge_id: string; problems: number[] };
+    const devAnswers2 = await Promise.all(devChallenge2.problems.map(sha256First8));
+    const resDevVerifyOk = await authApp.fetch(
+      new Request('https://botcha.ai/v1/auth/device-code/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-App-Secret': appData.app_secret },
+        body: JSON.stringify({ challenge_id: devChallenge2.challenge_id, answers: devAnswers2 }),
+      }),
+      env
+    );
+    expect(resDevVerifyOk.status).toBe(200);
+    const devVerifyBody = await resDevVerifyOk.json() as any;
+    expect(devVerifyBody.code).toMatch(/^BOTCHA-/);
   });
 
   test('POST /dashboard/code rejects invalid recovery code with 400 JSON when Accept: application/json', async () => {
@@ -454,6 +539,29 @@ describe('2. Dashboard Auth Boundary (dashboard/auth.tsx)', () => {
     const authApp = new Hono<{ Bindings: typeof env }>();
     authApp.post('/dashboard/login', handleLogin as any);
     authApp.post('/dashboard/email-login', handleEmailLogin as any);
+
+    // Exhaust /dashboard/login limit (20/hr/IP)
+    for (let i = 0; i < 20; i++) {
+      const r = await authApp.fetch(
+        new Request('https://botcha.ai/dashboard/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': '203.0.113.11' },
+          body: 'app_id=app_nonexistent&app_secret=sk_wrong',
+        }),
+        env
+      );
+      expect(r.status).toBe(302);
+    }
+    const rLoginBlocked = await authApp.fetch(
+      new Request('https://botcha.ai/dashboard/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': '203.0.113.11' },
+        body: 'app_id=app_nonexistent&app_secret=sk_wrong',
+      }),
+      env
+    );
+    expect(rLoginBlocked.status).toBe(429);
+    expect((await rLoginBlocked.json() as any).error).toBe('RATE_LIMIT_EXCEEDED');
 
     // Exhaust email-login limit (10/hr/IP)
     for (let i = 0; i < 10; i++) {
@@ -776,6 +884,68 @@ describe('4. Core Worker API Security (index.tsx)', () => {
     );
     expect(resUnverified.status).toBe(403);
     expect((await resUnverified.json() as any).error).toBe('EMAIL_NOT_VERIFIED');
+
+    // Conflicting non-JWT sources: ?app_id=<verified> + X-App-Id: <unverified> on /v1/webhooks -> 403 APP_ID_MISMATCH
+    const resQueryHeaderMismatch = await workerApp.fetch(
+      new Request(`https://botcha.ai/v1/webhooks?app_id=${verifiedApp.app_id}`, {
+        method: 'GET',
+        headers: {
+          'X-App-Id': unverifiedApp.app_id,
+          'X-App-Secret': unverifiedApp.app_secret,
+        },
+      }),
+      env as any
+    );
+    expect(resQueryHeaderMismatch.status).toBe(403);
+    expect((await resQueryHeaderMismatch.json() as any).error).toBe('APP_ID_MISMATCH');
+
+    // Conflicting non-JWT sources: ?app_id=<verified> + body.app_id: <unverified> on /v1/auth/dashboard -> 403 APP_ID_MISMATCH
+    const resQueryBodyMismatch = await workerApp.fetch(
+      new Request(`https://botcha.ai/v1/auth/dashboard?app_id=${verifiedApp.app_id}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          app_id: unverifiedApp.app_id,
+          app_secret: unverifiedApp.app_secret,
+        }),
+      }),
+      env as any
+    );
+    expect(resQueryBodyMismatch.status).toBe(403);
+    expect((await resQueryBodyMismatch.json() as any).error).toBe('APP_ID_MISMATCH');
+  });
+
+  test('cookie-authenticated botcha_session requests to GET/POST /v1/webhooks pass requireAppId without redundant app_id', async () => {
+    const env = makeEnv();
+    const appData = await seedVerifiedApp(env.APPS, 'cookiewebhook@example.com');
+    const dashJwt = await generateSessionToken(appData.app_id, JWT_SECRET);
+
+    const postRes = await workerApp.fetch(
+      new Request('https://botcha.ai/v1/webhooks', {
+        method: 'POST',
+        headers: {
+          Cookie: `botcha_session=${dashJwt}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ url: 'https://hooks.example.com/from-cookie' }),
+      }),
+      env as any
+    );
+    expect(postRes.status).toBe(201);
+
+    const getRes = await workerApp.fetch(
+      new Request('https://botcha.ai/v1/webhooks', {
+        method: 'GET',
+        headers: {
+          Cookie: `botcha_session=${dashJwt}`,
+        },
+      }),
+      env as any
+    );
+    expect(getRes.status).toBe(200);
+    const body = await getRes.json() as any;
+    expect(body.webhooks).toHaveLength(1);
+    expect(body.webhooks[0].url).toBe('https://hooks.example.com/from-cookie');
   });
 
   test('GET /device escapes reflected XSS, removes .innerHTML and auto-approve, and prompts login when unauthenticated', async () => {
@@ -915,6 +1085,60 @@ describe('5. Dashboard Account XSS Escaping (dashboard/account.tsx)', () => {
     expect(html).not.toContain('</script><script>alert(1)</script>');
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
     expect(html).toContain("'Accept': 'application/json'");
+  });
+
+  test('reads TAP agent reputation score from env.SESSIONS (not env.AGENTS) and renders real score', async () => {
+    const env = makeEnv();
+    const appData = await seedVerifiedApp(env.APPS, 'rep@example.com');
+    const agent = (await createAgent(env.AGENTS as any, appData.app_id, {
+      name: 'HighRepAgent',
+      operator: 'Acme',
+    }))!;
+
+    // Seed real reputation score ONLY in env.SESSIONS (not env.AGENTS)
+    const now = Date.now();
+    await env.SESSIONS.put(
+      `reputation:${agent.agent_id}`,
+      JSON.stringify({
+        agent_id: agent.agent_id,
+        app_id: appData.app_id,
+        score: 820,
+        tier: 'excellent',
+        event_count: 14,
+        positive_events: 14,
+        negative_events: 0,
+        last_event_at: now,
+        created_at: now,
+        updated_at: now,
+        category_scores: {
+          verification: 100,
+          attestation: 80,
+          delegation: 60,
+          session: 40,
+          violation: 0,
+          endorsement: 40,
+        },
+      })
+    );
+    expect(await env.AGENTS.get(`reputation:${agent.agent_id}`)).toBeNull();
+
+    const dashJwt = await generateSessionToken(appData.app_id, JWT_SECRET);
+    const accApp = new Hono<{ Bindings: typeof env; Variables: { dashboardAppId?: string } }>();
+    accApp.get('/account', requireDashboardAuth as any, handleAccountPage as any);
+
+    const res = await accApp.fetch(
+      new Request('https://botcha.ai/account', {
+        headers: { Cookie: `botcha_session=${dashJwt}`, Accept: 'text/html' },
+      }),
+      env
+    );
+    expect(res.status).toBe(200);
+    const html = await res.text();
+
+    expect(html).toContain('820');
+    expect(html).toContain('excellent');
+    expect(html).toContain('14 events');
+    expect(html).not.toContain('>500 &middot;');
   });
 });
 

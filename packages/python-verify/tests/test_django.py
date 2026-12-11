@@ -182,3 +182,16 @@ def test_django_excluded_path_segment_boundary(middleware, request_factory):
     request = request_factory.get("/api/health-admin")
     response = middleware(request)
     assert response.status_code == 401
+
+
+def test_django_leading_double_slash_path_not_bypassed(middleware, request_factory):
+    """Leading '//' POSIX paths must still be normalized to '/' and verified."""
+    assert middleware._should_verify_path("//api/data") is True
+    assert middleware._should_verify_path("//api/health/../secret") is True
+
+    for path in ("//api/data", "//api/health/../secret"):
+        request = request_factory.get(path)
+        # Preserve raw double-slash path if RequestFactory normalized it
+        request.path = path
+        response = middleware(request)
+        assert response.status_code == 401

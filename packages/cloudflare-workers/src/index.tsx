@@ -346,12 +346,12 @@ async function requireAppId(c: Context<{ Bindings: Bindings; Variables: Variable
     }
   }
 
-  // Try JWT claim if Bearer token present.
-  // Accepts both botcha-verified (fresh challenge) and botcha-agent-identity
-  // (OAuth re-identification) tokens so agents can omit X-App-ID.
+  // Try JWT claim if Bearer token or botcha_session cookie is present.
+  // Accepts both botcha-verified (fresh challenge / dashboard session) and botcha-agent-identity
+  // (OAuth re-identification) tokens so agents and dashboard sessions can omit X-App-ID.
   let jwtAppId: string | undefined;
   const authHeader = c.req.header('authorization');
-  const token = extractBearerToken(authHeader);
+  const token = extractBearerToken(authHeader) || getCookie(c, 'botcha_session');
   if (token) {
     try {
       const publicKey = getPublicKey(c.env);
@@ -366,29 +366,17 @@ async function requireAppId(c: Context<{ Bindings: Bindings; Variables: Variable
     }
   }
 
-  // 2. Cross-check ALL supplied app_id sources against jwtAppId when a Bearer token is present
-  if (jwtAppId) {
-    if (queryAppId && queryAppId !== jwtAppId) {
-      return c.json({
-        success: false,
-        error: 'APP_ID_MISMATCH',
-        message: `Query app_id '${queryAppId}' does not match token app_id '${jwtAppId}'.`,
-      }, 403);
-    }
-    if (headerAppId && headerAppId !== jwtAppId) {
-      return c.json({
-        success: false,
-        error: 'APP_ID_MISMATCH',
-        message: `Header X-App-Id '${headerAppId}' does not match token app_id '${jwtAppId}'.`,
-      }, 403);
-    }
-    if (bodyAppId && bodyAppId !== jwtAppId) {
-      return c.json({
-        success: false,
-        error: 'APP_ID_MISMATCH',
-        message: `Body app_id '${bodyAppId}' does not match token app_id '${jwtAppId}'.`,
-      }, 403);
-    }
+  // 2. Cross-check ALL supplied non-empty app_id sources for consistency
+  //    Prevents bypassing email_verified by mixing ?app_id=<verified> with X-App-Id/body.app_id=<unverified>
+  const suppliedAppIds = [jwtAppId, queryAppId, headerAppId, bodyAppId].filter(
+    (v): v is string => typeof v === 'string' && v.length > 0
+  );
+  if (new Set(suppliedAppIds).size > 1) {
+    return c.json({
+      success: false,
+      error: 'APP_ID_MISMATCH',
+      message: 'Conflicting app_id values provided across token, query, header, and body.',
+    }, 403);
   }
 
   // Prefer jwtAppId so email_verified is ALWAYS checked against the authenticated token's app_id

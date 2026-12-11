@@ -136,12 +136,10 @@ export async function resolveANSNameRoute(c: Context) {
       }, 404);
     }
 
-    // Check if this ANS name is already BOTCHA-verified
+    // Check if this ANS name is already BOTCHA-verified (normalized lowercase lookup)
     const registryEntry = await (async () => {
       try {
-        const key = `ans_registry:${result.name!.domain}:${result.name!.label}`;
-        const raw = await c.env.AGENTS.get(key);
-        return raw ? JSON.parse(raw) as ANSRegistryEntry : null;
+        return await getANSRegistryEntry(c.env.AGENTS, result.name!.domain, result.name!.label);
       } catch {
         return null;
       }

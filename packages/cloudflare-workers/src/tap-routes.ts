@@ -247,6 +247,23 @@ export async function registerTAPAgentRoute(c: Context) {
           message: 'Agent does not belong to this app'
         }, 403);
       }
+
+      // Require matching agent identity token or app-owner credentials when updating
+      // an agent that already has TAP enabled OR belongs to a paired app.
+      if (!isAppOwner && (!appAccess.agentId || appAccess.agentId !== body.agent_id)) {
+        let isPairedApp = false;
+        if (c.env?.APPS) {
+          const appInfo = await getApp(c.env.APPS, appAccess.appId!);
+          isPairedApp = appInfo?.registration_policy === 'paired';
+        }
+        if (existing.agent.tap_enabled || isPairedApp) {
+          return c.json({
+            success: false,
+            error: 'AGENT_MISMATCH',
+            message: 'Updating this agent requires an agent identity token matching agent_id or app-owner credentials.'
+          }, 403);
+        }
+      }
       const now = Date.now();
       // Hash provider API key if provided — never store plaintext
       let providerKeyHash = (existing.agent as any).provider_key_hash;
@@ -837,12 +854,12 @@ export async function rotateKeyRoute(c: Context) {
       }
     }
 
-    // Enforce agent ownership: agent-scoped token can only rotate its own key
-    if (!isAppOwner && callerAgentId && callerAgentId !== agentId) {
+    // Enforce agent ownership: requires app-owner credentials or an agent identity token matching agentId
+    if (!isAppOwner && (!callerAgentId || callerAgentId !== agentId)) {
       return c.json({
         success: false,
         error: 'AGENT_MISMATCH',
-        message: 'Authenticated agent can only rotate its own public key. Use X-App-Secret or dashboard session for admin key recovery.',
+        message: 'Rotating an agent public key requires an agent identity token matching the target agent_id or app-owner credentials (X-App-Secret or dashboard session).',
       }, 403);
     }
 

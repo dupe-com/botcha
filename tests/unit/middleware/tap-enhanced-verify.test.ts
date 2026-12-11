@@ -347,5 +347,32 @@ describe('tapEnhancedVerify middleware security', () => {
       expect(call2.next).not.toHaveBeenCalled();
       expect(call2.res.status).toHaveBeenCalledWith(403);
     });
+
+    test('rejects issuerless agent attempting to spoof trustedIssuers via x-tap-intent.issuer', async () => {
+      const { agent, headers } = await createEd25519AgentAndSignedHeaders({
+        agentId: 'agent_no_issuer_spoof',
+        issuer: undefined,
+        intent: { action: 'browse', resource: 'products', issuer: 'anthropic.com' },
+      });
+      const agentsKV = createMockKV({
+        [`agent:${agent.agent_id}`]: JSON.stringify(agent),
+      });
+      const middleware = tapVerifyModes.signatureOnly({
+        agentsKV,
+        trustedIssuers: ['anthropic.com'],
+      });
+
+      const { req, res, next } = createExpressMocks(headers);
+      await middleware(req, res, next);
+
+      expect(next).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          success: false,
+          details: 'Agent issuer is required when trustedIssuers is configured',
+        })
+      );
+    });
   });
 });

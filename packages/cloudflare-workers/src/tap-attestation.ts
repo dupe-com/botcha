@@ -250,26 +250,24 @@ export async function issueAttestation(
             error: `Cannot attest wildcard capability "${rule}": app-owner credentials required`,
           };
         }
-        if (registeredCaps.length > 0) {
-          const matchingCaps = registeredCaps.filter(c => c.action === reqAction);
-          if (matchingCaps.length === 0) {
-            return {
-              success: false,
-              error: `Cannot attest capability "${rule}": action "${reqAction}" is not in agent's registered capabilities`,
-            };
+        const matchingCaps = registeredCaps.filter(c => c.action === reqAction);
+        if (matchingCaps.length === 0) {
+          return {
+            success: false,
+            error: `Cannot attest capability "${rule}": action "${reqAction}" is not in agent's registered capabilities`,
+          };
+        }
+        const scopeAllowed = matchingCaps.some(cap => {
+          if (!cap.scope || cap.scope.length === 0 || cap.scope.includes('*')) {
+            return true;
           }
-          const scopeAllowed = matchingCaps.some(cap => {
-            if (!cap.scope || cap.scope.length === 0 || cap.scope.includes('*')) {
-              return true;
-            }
-            return reqResource !== '*' && cap.scope.includes(reqResource);
-          });
-          if (!scopeAllowed) {
-            return {
-              success: false,
-              error: `Cannot attest capability "${rule}": resource "${reqResource}" exceeds agent's registered scope`,
-            };
-          }
+          return reqResource !== '*' && cap.scope.includes(reqResource);
+        });
+        if (!scopeAllowed) {
+          return {
+            success: false,
+            error: `Cannot attest capability "${rule}": resource "${reqResource}" exceeds agent's registered scope`,
+          };
         }
       }
     }

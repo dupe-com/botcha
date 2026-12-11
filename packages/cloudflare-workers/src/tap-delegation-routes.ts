@@ -53,12 +53,12 @@ export async function createDelegationRoute(c: Context) {
       }, 400);
     }
 
-    // Enforce agent ownership: an agent-scoped token can only delegate from itself
-    if (!appAccess.isAppOwner && appAccess.agentId && appAccess.agentId !== body.grantor_id) {
+    // Enforce agent ownership: requires app-owner credentials or an agent identity token matching grantor_id
+    if (!appAccess.isAppOwner && (!appAccess.agentId || appAccess.agentId !== body.grantor_id)) {
       return c.json({
         success: false,
         error: 'AGENT_MISMATCH',
-        message: 'Authenticated agent cannot create delegations on behalf of a different grantor_id.'
+        message: 'Creating a delegation requires an agent identity token matching grantor_id or app-owner credentials.'
       }, 403);
     }
 
@@ -363,18 +363,18 @@ export async function revokeDelegationRoute(c: Context) {
       }, 403);
     }
 
-    // Enforce agent ownership: agent-scoped tokens may only revoke delegations where
-    // they are the grantor or grantee (app owners may revoke any delegation in the app).
+    // Enforce agent ownership: requires app-owner credentials or an agent identity token
+    // matching the delegation's grantor or grantee.
     if (
       !appAccess.isAppOwner &&
-      appAccess.agentId &&
-      appAccess.agentId !== existing.delegation.grantor_id &&
-      appAccess.agentId !== existing.delegation.grantee_id
+      (!appAccess.agentId ||
+        (appAccess.agentId !== existing.delegation.grantor_id &&
+         appAccess.agentId !== existing.delegation.grantee_id))
     ) {
       return c.json({
         success: false,
         error: 'AGENT_MISMATCH',
-        message: 'Authenticated agent can only revoke delegations it granted or received.'
+        message: 'Revoking a delegation requires an agent identity token for the grantor or grantee, or app-owner credentials.'
       }, 403);
     }
 

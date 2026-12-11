@@ -96,7 +96,7 @@ class BotchaVerify:
             HTTPException: If token is invalid and auto_error=True
         """
         # Extract token from Authorization header
-        if credentials:
+        if isinstance(credentials, HTTPAuthorizationCredentials):
             token = credentials.credentials
         else:
             # Manual extraction as fallback

@@ -1398,7 +1398,11 @@ describe('TAP Routes - rotateKeyRoute (JWK support)', () => {
     mockExtractBearerToken.mockReturnValue('mock-jwt-token');
     mockVerifyToken.mockResolvedValue({
       valid: true,
-      payload: { app_id: TEST_APP_ID } as any,
+      payload: {
+        app_id: TEST_APP_ID,
+        agent_id: TEST_AGENT_ID,
+        type: 'botcha-agent-identity',
+      } as any,
     });
   });
 

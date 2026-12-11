@@ -324,7 +324,7 @@ export async function verifyX402Payment(
         errorCode: 'SIGNATURE_INVALID',
       };
     }
-    const nonceKey = `x402_nonce:${normalizedNonce}`;
+    const nonceKey = getX402NonceKey(payload.nonce);
     const existingNonce = await noncesKV.get(nonceKey);
     if (existingNonce) {
       return {
@@ -441,6 +441,13 @@ const USDC_VERSION_HASH = keccak_256(utf8ToBytes('2'));
 
 function normalizeHex(value: string): string {
   return value.replace(/^0x/i, '');
+}
+
+/**
+ * Compute the canonical KV key for an x402 replay-protection nonce.
+ */
+export function getX402NonceKey(nonce: string): string {
+  return `x402_nonce:${normalizeHex(nonce).toLowerCase()}`;
 }
 
 function isHexAddress(value: string): boolean {

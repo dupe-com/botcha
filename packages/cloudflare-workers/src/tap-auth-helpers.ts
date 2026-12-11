@@ -134,8 +134,10 @@ export async function validateTAPAppAccess(
 }
 
 /**
- * Enforce that an agent-scoped token cannot act on behalf of a different agent.
- * App-owner sessions (dashboard-session) are exempt.
+ * Enforce that the caller either holds app-owner credentials or an
+ * agent-scoped identity token matching `targetAgentId`.
+ * Ordinary challenge-solved `botcha-verified` tokens (which carry no
+ * `agent_id`) are rejected to prevent cross-agent impersonation.
  */
 export function assertAgentOwnership(
   appAccess: TAPAppAccessResult,
@@ -144,12 +146,12 @@ export function assertAgentOwnership(
   if (appAccess.isAppOwner) {
     return { allowed: true }
   }
-  if (appAccess.agentId && appAccess.agentId !== targetAgentId) {
+  if (!appAccess.agentId || appAccess.agentId !== targetAgentId) {
     return {
       allowed: false,
       status: 403,
       error: 'AGENT_MISMATCH',
-      message: 'Authenticated agent cannot perform this action on behalf of a different agent.',
+      message: 'This action requires an agent identity token matching target agent_id or app-owner credentials.',
     }
   }
   return { allowed: true }

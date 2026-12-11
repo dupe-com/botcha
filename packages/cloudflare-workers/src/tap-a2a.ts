@@ -25,6 +25,27 @@ import { validateExternalUrl } from './safe-fetch.js';
 export const VALID_A2A_TRUST_LEVELS = ['basic', 'verified', 'enterprise'] as const;
 export type A2ATrustLevel = (typeof VALID_A2A_TRUST_LEVELS)[number];
 
+/**
+ * Normalize an agent URL for consistent registry indexing and lookup.
+ * Canonicalizes scheme/host casing, default ports (e.g. :443), and trailing slashes
+ * so `https://legit.example.com` and `https://LEGIT.example.com/` map to the same key.
+ */
+export function normalizeAgentUrl(url: string): string {
+  const trimmed = url.trim();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.pathname === '/' && !parsed.search && !parsed.hash) {
+      return parsed.origin;
+    }
+    if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+    }
+    return parsed.toString();
+  } catch {
+    return trimmed.toLowerCase().replace(/\/+$/, '');
+  }
+}
+
 // ============ A2A TYPES ============
 
 export interface A2AAgentCardAuthentication {
@@ -601,7 +622,8 @@ export async function listVerifiedCards(
 
     // If filtering by agent_url, use the per-agent index (newest first)
     if (opts.agent_url) {
-      const indexData = await sessions.get(`a2a_registry:${encodeURIComponent(opts.agent_url)}`, 'text');
+      const normalizedUrl = normalizeAgentUrl(opts.agent_url);
+      const indexData = await sessions.get(`a2a_registry:${encodeURIComponent(normalizedUrl)}`, 'text');
       const ids: string[] = indexData ? JSON.parse(indexData) : [];
 
       const results: A2AAttestation[] = [];
@@ -651,8 +673,9 @@ async function updateCardRegistryIndex(
   operation: 'add' | 'remove'
 ): Promise<void> {
   try {
-    // Per-agent index
-    const agentKey = `a2a_registry:${encodeURIComponent(agentUrl)}`;
+    // Per-agent index (normalized URL key)
+    const normalizedUrl = normalizeAgentUrl(agentUrl);
+    const agentKey = `a2a_registry:${encodeURIComponent(normalizedUrl)}`;
     const agentData = await sessions.get(agentKey, 'text');
     let agentIds: string[] = agentData ? JSON.parse(agentData) : [];
 
@@ -687,6 +710,7 @@ async function updateCardRegistryIndex(
 
 export default {
   getBotchaAgentCard,
+  normalizeAgentUrl,
   canonicalizeCard,
   hashCard,
   attestCard,

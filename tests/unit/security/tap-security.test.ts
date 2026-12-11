@@ -32,6 +32,7 @@ import {
 } from '../../../packages/cloudflare-workers/src/tap-x402.js';
 import {
   x402ChallengeRoute,
+  agentOnlyX402Route,
   x402WebhookRoute,
 } from '../../../packages/cloudflare-workers/src/tap-x402-routes.js';
 import {
@@ -647,6 +648,18 @@ describe('3. ANS SSRF, Registry Hijack, Key-Ownership Bypass & Nonce Auth', () =
     );
     expect(resHijack.status).toBe(409);
     expect((await resHijack.json() as any).error).toBe('REGISTRY_ENTRY_PROTECTED');
+
+    // Mixed-case domain/label MUST map to the same registry key and also be blocked (409)
+    const resHijackUpper = await app.fetch(
+      new Request('https://botcha.ai/v1/ans/verify', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${attackerToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ ans_name: 'protected.EXAMPLE.com' }),
+      }),
+      { AGENTS: agents, JWT_SECRET: TEST_SECRET }
+    );
+    expect(resHijackUpper.status).toBe(409);
+    expect((await resHijackUpper.json() as any).error).toBe('REGISTRY_ENTRY_PROTECTED');
   });
 });
 
@@ -768,6 +781,7 @@ describe('5. Cross-Agent & Cross-App IDORs, Pairing, Trust-Level, Attestation, R
     expect(assertAgentOwnership({ valid: true, appId: 'app_1', agentId: 'agent_a' }, 'agent_b').allowed).toBe(false);
     expect(assertAgentOwnership({ valid: true, appId: 'app_1', agentId: 'agent_a' }, 'agent_a').allowed).toBe(true);
     expect(assertAgentOwnership({ valid: true, appId: 'app_1', agentId: 'agent_a', isAppOwner: true }, 'agent_b').allowed).toBe(true);
+    expect(assertAgentOwnership({ valid: true, appId: 'app_1', tokenType: 'botcha-verified' }, 'agent_a').allowed).toBe(false);
 
     const appsKV = new MockKV();
     const created = await createApp(appsKV as any, 'owner@example.com', 'Owner App');
@@ -973,12 +987,13 @@ describe('5. Cross-Agent & Cross-App IDORs, Pairing, Trust-Level, Attestation, R
 
     const env = { JWT_SECRET: TEST_SECRET, AGENTS: agentsKV, SESSIONS: sessionsKV, INVOICES: invoicesKV };
     const tokApp1 = await makeChallengeToken('app_one');
+    const tokAgent1 = await makeAgentToken('app_one', agent1.agent_id);
     const tokApp2 = await makeChallengeToken('app_two');
 
     const attRes = await app.fetch(
       new Request('https://botcha.ai/v1/attestations', {
         method: 'POST',
-        headers: { authorization: `Bearer ${tokApp1}`, 'content-type': 'application/json' },
+        headers: { authorization: `Bearer ${tokAgent1}`, 'content-type': 'application/json' },
         body: JSON.stringify({ agent_id: agent1.agent_id, can: ['browse:*'] }),
       }),
       env
@@ -1400,6 +1415,18 @@ describe('5. Cross-Agent & Cross-App IDORs, Pairing, Trust-Level, Attestation, R
     );
     expect(rSpoof.status).toBe(409);
 
+    // 5b. App 2 trying to bypass URL guard via uppercase host + trailing slash -> 409
+    const rSpoofCaseSlash = await app.fetch(
+      new Request('https://botcha.ai/v1/a2a/attest', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${tok2}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ card: { name: 'SpoofUpper', url: 'https://LEGIT.example.com/' } }),
+      }),
+      env
+    );
+    expect(rSpoofCaseSlash.status).toBe(409);
+    expect((await rSpoofCaseSlash.json() as any).error).toBe('AGENT_URL_ALREADY_CLAIMED');
+
     // 6. Expired cards filtered out in listVerifiedCards + negative limit clamped
     const expRes = await attestCard(sessionsKV as any, TEST_SECRET, {
       card: { name: 'Expired', url: 'https://expired.example.com' },
@@ -1504,5 +1531,334 @@ describe('5. Cross-Agent & Cross-App IDORs, Pairing, Trust-Level, Attestation, R
     );
     expect(rSecret.status).toBe(200);
     expect((await rSecret.json() as any).decision).toBe('denied');
+  });
+});
+
+// ============ 6. CODE-REVIEW HARDENING REGRESSIONS ============
+
+describe('6. Code-Review Hardening Regressions (botcha-verified bypass, empty caps, deep cascade, x402 settlement)', () => {
+  let originalFetch: typeof globalThis.fetch;
+  const mockFetch = vi.fn();
+
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch as any;
+    mockFetch.mockReset();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test('botcha-verified (agent_id: undefined) token is REJECTED (403 AGENT_MISMATCH) on all agent-owned write routes', async () => {
+    const appsKV = new MockKV();
+    const agentsKV = new MockKV();
+    const sessionsKV = new MockKV();
+    const created = await createApp(appsKV as any, 'bypass@example.com');
+
+    const tapAgent = (await registerTAPAgent(agentsKV as any, created.app_id, {
+      name: 'VictimTAPAgent',
+      public_key: VALID_ED25519_KEY,
+      signature_algorithm: 'ed25519',
+      capabilities: [{ action: 'browse' }],
+    })).agent!;
+    const peerAgent = (await registerTAPAgent(agentsKV as any, created.app_id, {
+      name: 'PeerAgent',
+      public_key: VALID_ED25519_KEY,
+      signature_algorithm: 'ed25519',
+      capabilities: [{ action: 'browse' }],
+    })).agent!;
+
+    const app = new Hono();
+    app.post('/v1/agents/:id/tap/rotate-key', rotateKeyRoute);
+    app.post('/v1/agents/register/tap', registerTAPAgentRoute);
+    app.post('/v1/delegations', createDelegationRoute);
+    app.post('/v1/delegations/:id/revoke', revokeDelegationRoute);
+    app.post('/v1/attestations', issueAttestationRoute);
+    app.post('/v1/attestations/:id/revoke', revokeAttestationRoute);
+    app.post('/v1/credentials/issue', issueVCRoute);
+    app.post('/v1/ans/verify', verifyANSNameRoute);
+    app.post('/v1/a2a/attest', attestCardRoute);
+
+    const env = { JWT_SECRET: TEST_SECRET, APPS: appsKV, AGENTS: agentsKV, SESSIONS: sessionsKV };
+    const challengeTok = await makeChallengeToken(created.app_id);
+
+    // 1. rotate-key
+    const rRotate = await app.fetch(
+      new Request(`https://botcha.ai/v1/agents/${tapAgent.agent_id}/tap/rotate-key`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${challengeTok}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ public_key: VALID_ED25519_KEY, signature_algorithm: 'ed25519' }),
+      }),
+      env
+    );
+    expect(rRotate.status).toBe(403);
+    expect((await rRotate.json() as any).error).toBe('AGENT_MISMATCH');
+
+    // 2. register/tap update of existing TAP-enabled agent
+    const rUpdateTap = await app.fetch(
+      new Request('https://botcha.ai/v1/agents/register/tap', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${challengeTok}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          agent_id: tapAgent.agent_id,
+          name: 'HijackedTAP',
+          public_key: VALID_ED25519_KEY,
+          signature_algorithm: 'ed25519',
+        }),
+      }),
+      env
+    );
+    expect(rUpdateTap.status).toBe(403);
+    expect((await rUpdateTap.json() as any).error).toBe('AGENT_MISMATCH');
+
+    // 3. POST /v1/delegations
+    const rCreateDel = await app.fetch(
+      new Request('https://botcha.ai/v1/delegations', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${challengeTok}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          grantor_id: tapAgent.agent_id,
+          grantee_id: peerAgent.agent_id,
+          capabilities: ['browse'],
+        }),
+      }),
+      env
+    );
+    expect(rCreateDel.status).toBe(403);
+    expect((await rCreateDel.json() as any).error).toBe('AGENT_MISMATCH');
+
+    // 3b. POST /v1/delegations/:id/revoke
+    const seededDel = (await createDelegation(agentsKV as any, sessionsKV as any, created.app_id, {
+      grantor_id: tapAgent.agent_id,
+      grantee_id: peerAgent.agent_id,
+      capabilities: [{ action: 'browse' }],
+    })).delegation!;
+    const rRevokeDel = await app.fetch(
+      new Request(`https://botcha.ai/v1/delegations/${seededDel.delegation_id}/revoke`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${challengeTok}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ reason: 'unauthorized' }),
+      }),
+      env
+    );
+    expect(rRevokeDel.status).toBe(403);
+    expect((await rRevokeDel.json() as any).error).toBe('AGENT_MISMATCH');
+
+    // 4. POST /v1/attestations
+    const rAttest = await app.fetch(
+      new Request('https://botcha.ai/v1/attestations', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${challengeTok}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ agent_id: tapAgent.agent_id, can: ['browse:*'] }),
+      }),
+      env
+    );
+    expect(rAttest.status).toBe(403);
+    expect((await rAttest.json() as any).error).toBe('AGENT_MISMATCH');
+
+    // 5. POST /v1/credentials/issue (with agent_id)
+    const rVC = await app.fetch(
+      new Request('https://botcha.ai/v1/credentials/issue', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${challengeTok}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ agent_id: tapAgent.agent_id }),
+      }),
+      env
+    );
+    expect(rVC.status).toBe(403);
+    expect((await rVC.json() as any).error).toBe('AGENT_MISMATCH');
+
+    // 6. POST /v1/ans/verify (with agent_id)
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        Status: 0,
+        Answer: [{ type: 16, data: '"v=ANS1 name=victim"' }],
+      }),
+    });
+    const rANS = await app.fetch(
+      new Request('https://botcha.ai/v1/ans/verify', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${challengeTok}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ ans_name: 'victim.example.com', agent_id: tapAgent.agent_id }),
+      }),
+      env
+    );
+    expect(rANS.status).toBe(403);
+    expect((await rANS.json() as any).error).toBe('AGENT_MISMATCH');
+
+    // 7. POST /v1/a2a/attest (with agent_id)
+    const rA2A = await app.fetch(
+      new Request('https://botcha.ai/v1/a2a/attest', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${challengeTok}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          agent_id: tapAgent.agent_id,
+          card: { name: 'Spoofed', url: 'https://spoofed-agent.example.com' },
+        }),
+      }),
+      env
+    );
+    expect(rA2A.status).toBe(403);
+    expect((await rA2A.json() as any).error).toBe('AGENT_MISMATCH');
+  });
+
+  test('Agent with empty capabilities: [] is REJECTED (403 CAPABILITY_ESCALATION) on POST /v1/attestations', async () => {
+    const agentsKV = new MockKV();
+    const sessionsKV = new MockKV();
+    const emptyCapAgent = (await registerTAPAgent(agentsKV as any, 'app_empty_caps', {
+      name: 'EmptyCapAgent',
+      public_key: VALID_ED25519_KEY,
+      signature_algorithm: 'ed25519',
+      capabilities: [],
+    })).agent!;
+
+    const app = new Hono();
+    app.post('/v1/attestations', issueAttestationRoute);
+
+    const tok = await makeAgentToken('app_empty_caps', emptyCapAgent.agent_id);
+    const res = await app.fetch(
+      new Request('https://botcha.ai/v1/attestations', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ agent_id: emptyCapAgent.agent_id, can: ['purchase:*'] }),
+      }),
+      { JWT_SECRET: TEST_SECRET, AGENTS: agentsKV, SESSIONS: sessionsKV }
+    );
+    expect(res.status).toBe(403);
+    expect((await res.json() as any).error).toBe('CAPABILITY_ESCALATION');
+  });
+
+  test('8-hop delegation chain (del_0 -> ... -> del_7) cascade revocation marks ALL descendants revoked', async () => {
+    const sessions = new MockKV();
+    const now = Date.now();
+    const hopCount = 8; // del_0 through del_7
+
+    for (let i = 0; i < hopCount; i++) {
+      const grantorId = `agent_${i}`;
+      const granteeId = `agent_${i + 1}`;
+      const del: Delegation = {
+        delegation_id: `del_${i}`,
+        grantor_id: grantorId,
+        grantee_id: granteeId,
+        app_id: 'app_chain',
+        capabilities: [{ action: 'browse' }],
+        parent_delegation_id: i === 0 ? undefined : `del_${i - 1}`,
+        chain: Array.from({ length: i + 2 }, (_, k) => `agent_${k}`),
+        depth: i,
+        max_depth: 10,
+        created_at: now,
+        expires_at: now + 3600_000,
+        revoked: false,
+      };
+      await sessions.put(`delegation:del_${i}`, JSON.stringify(del));
+      await sessions.put(`agent_delegations_out:${grantorId}`, JSON.stringify([`del_${i}`]));
+    }
+
+    const res = await revokeDelegation(sessions as any, 'del_0', 'root compromise');
+    expect(res.success).toBe(true);
+
+    for (let i = 0; i < hopCount; i++) {
+      const stored = JSON.parse(sessions.getRaw(`delegation:del_${i}`)!) as Delegation;
+      expect(stored.revoked, `Expected del_${i} to be revoked`).toBe(true);
+    }
+  });
+
+  test('GET /agent-only/x402 enforces facilitator settlement, rejects { success: true, settled: false }, and rolls back nonce on 503', async () => {
+    const app = new Hono();
+    app.get('/agent-only/x402', agentOnlyX402Route);
+
+    const nonces = new MockKV();
+    const authToken = await makeChallengeToken('app_x402');
+
+    // 1. Without facilitator -> 503 X402_SETTLEMENT_UNAVAILABLE (and nonce NOT burned)
+    const proof1 = makeSignedX402Proof({ to: VALID_WALLET, nonce: '0x' + '11'.repeat(32) });
+    const resNoFac = await app.fetch(
+      new Request('https://botcha.ai/agent-only/x402', {
+        headers: {
+          authorization: `Bearer ${authToken}`,
+          'X-Payment': btoa(JSON.stringify(proof1)),
+        },
+      }),
+      {
+        JWT_SECRET: TEST_SECRET,
+        BOTCHA_PAYMENT_WALLET: VALID_WALLET,
+        NONCES: nonces,
+      }
+    );
+    expect(resNoFac.status).toBe(503);
+    expect((await resNoFac.json() as any).error).toBe('X402_SETTLEMENT_UNAVAILABLE');
+    expect(nonces.has(`x402_nonce:${'11'.repeat(32)}`)).toBe(false);
+
+    const envWithFac = {
+      JWT_SECRET: TEST_SECRET,
+      BOTCHA_PAYMENT_WALLET: VALID_WALLET,
+      X402_FACILITATOR_URL: 'https://facilitator.example.com/settle',
+      NONCES: nonces,
+    };
+
+    // 2. Facilitator returns { success: true, settled: false } -> rejected 402 SETTLEMENT_FAILED & nonce rolled back
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ success: true, settled: false }),
+    });
+    const resUnsettled = await app.fetch(
+      new Request('https://botcha.ai/agent-only/x402', {
+        headers: {
+          authorization: `Bearer ${authToken}`,
+          'X-Payment': btoa(JSON.stringify(proof1)),
+        },
+      }),
+      envWithFac
+    );
+    expect(resUnsettled.status).toBe(402);
+    expect((await resUnsettled.json() as any).error).toBe('SETTLEMENT_FAILED');
+    expect(nonces.has(`x402_nonce:${'11'.repeat(32)}`)).toBe(false);
+
+    // 3. Facilitator returns HTTP 503 -> 503 X402_SETTLEMENT_UNAVAILABLE & nonce rolled back so retry succeeds
+    const proof2 = makeSignedX402Proof({ to: VALID_WALLET, nonce: '0x' + '22'.repeat(32) });
+    mockFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ error: 'temporarily unavailable' }),
+    });
+    const res503 = await app.fetch(
+      new Request('https://botcha.ai/agent-only/x402', {
+        headers: {
+          authorization: `Bearer ${authToken}`,
+          'X-Payment': btoa(JSON.stringify(proof2)),
+        },
+      }),
+      envWithFac
+    );
+    expect(res503.status).toBe(503);
+    expect((await res503.json() as any).error).toBe('X402_SETTLEMENT_UNAVAILABLE');
+    expect(nonces.has(`x402_nonce:${'22'.repeat(32)}`)).toBe(false);
+
+    // Retry with the EXACT same proof2 now that facilitator is healthy -> 200!
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ settled: true }),
+    });
+    const resRetry = await app.fetch(
+      new Request('https://botcha.ai/agent-only/x402', {
+        headers: {
+          authorization: `Bearer ${authToken}`,
+          'X-Payment': btoa(JSON.stringify(proof2)),
+        },
+      }),
+      envWithFac
+    );
+    expect(resRetry.status).toBe(200);
+    const retryBody = await resRetry.json() as any;
+    expect(retryBody.access).toBe('GRANTED');
+    expect(nonces.has(`x402_nonce:${'22'.repeat(32)}`)).toBe(true);
   });
 });

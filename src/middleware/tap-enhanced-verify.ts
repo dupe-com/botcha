@@ -493,6 +493,11 @@ function verifyAgentPolicy(
           error: `Intent issuer '${intentIssuer}' does not match agent issuer '${agent.issuer}'`
         };
       }
+    } else if (requireIssuerPresent) {
+      return {
+        valid: false,
+        error: 'Agent issuer is required when trustedIssuers is configured'
+      };
     } else if (intentIssuer) {
       if (!allowedIssuers.includes(intentIssuer)) {
         return {
@@ -500,11 +505,6 @@ function verifyAgentPolicy(
           error: `Intent issuer '${intentIssuer}' is not in trusted issuers`
         };
       }
-    } else if (requireIssuerPresent) {
-      return {
-        valid: false,
-        error: 'Agent issuer is required when trustedIssuers is configured'
-      };
     }
   }
 

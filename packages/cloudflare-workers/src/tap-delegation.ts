@@ -577,7 +577,7 @@ async function revokeDelegationInternal(
 
     // Cascade: find and revoke sub-delegations
     // We search the grantee's outbound delegations for any that reference this as parent
-    await cascadeRevocation(sessions, delegationId, reason, visited, depth + 1);
+    await cascadeRevocation(sessions, delegationId, reason, visited, depth);
 
     return { success: true, delegation };
 

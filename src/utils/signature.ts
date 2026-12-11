@@ -32,7 +32,7 @@ function isSafeDirectoryUrl(url: string): boolean {
       return false;
     }
 
-    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
     if (!hostname) {
       return false;
     }

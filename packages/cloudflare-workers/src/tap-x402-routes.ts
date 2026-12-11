@@ -30,6 +30,7 @@ import {
   buildPaymentRequiredDescriptor,
   parsePaymentHeader,
   verifyX402Payment,
+  getX402NonceKey,
   issueTokenForPayment,
   buildPaymentResponseHeader,
   storePaymentRecord,
@@ -40,6 +41,7 @@ import {
   BOTCHA_WALLET,
   USDC_BASE_ADDRESS,
   PAYMENT_DEADLINE_SECONDS,
+  type X402PaymentProof,
   type X402WebhookEvent,
   type X402PaymentRecord,
 } from './tap-x402.js';
@@ -85,6 +87,140 @@ function getWallet(env: any): string {
 
 function isUnsettledDemoAllowed(env: any): boolean {
   return env?.X402_ALLOW_UNSETTLED_DEMO === 'true';
+}
+
+type FacilitatorConfigResult =
+  | { ok: true; facilitatorUrl: string | null }
+  | { ok: false; status: 503; error: string; message: string };
+
+/**
+ * Resolve and validate the x402 settlement facilitator BEFORE verifying
+ * signatures or burning replay nonces.
+ */
+function resolveFacilitatorConfig(env: any): FacilitatorConfigResult {
+  const demoAllowed = isUnsettledDemoAllowed(env);
+  const facilitatorUrl = typeof env?.X402_FACILITATOR_URL === 'string'
+    ? env.X402_FACILITATOR_URL.trim()
+    : '';
+
+  if (!facilitatorUrl) {
+    if (!demoAllowed) {
+      return {
+        ok: false,
+        status: 503,
+        error: 'X402_SETTLEMENT_UNAVAILABLE',
+        message: 'On-chain x402 settlement facilitator (X402_FACILITATOR_URL) is not configured. Payment settlement is disabled.',
+      };
+    }
+    return { ok: true, facilitatorUrl: null };
+  }
+
+  const urlCheck = validateExternalUrl(facilitatorUrl);
+  if (!urlCheck.valid) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'X402_SETTLEMENT_UNAVAILABLE',
+      message: 'Configured X402_FACILITATOR_URL is invalid.',
+    };
+  }
+
+  return { ok: true, facilitatorUrl: urlCheck.normalizedUrl };
+}
+
+type FacilitatorSettlementResult =
+  | { ok: true }
+  | { ok: false; status: 402 | 503; error: string; message: string };
+
+/**
+ * Confirm on-chain settlement via the validated facilitator URL.
+ * Rolls back the replay nonce in NONCES KV if settlement fails transiently (503)
+ * or is rejected by the facilitator so the payer's nonce is not permanently burned.
+ */
+async function settleWithFacilitator(params: {
+  facilitatorUrl: string | null;
+  paymentHeader: string;
+  proof: X402PaymentProof;
+  payTo: string;
+  amount: string;
+  noncesKV: any;
+}): Promise<FacilitatorSettlementResult> {
+  const { facilitatorUrl, paymentHeader, proof, payTo, amount, noncesKV } = params;
+  if (!facilitatorUrl) {
+    return { ok: true };
+  }
+
+  const rollbackNonce = async () => {
+    try {
+      await noncesKV.delete(getX402NonceKey(proof.payload.nonce));
+    } catch (err) {
+      console.error('Failed to roll back x402 nonce after settlement failure:', err);
+    }
+  };
+
+  try {
+    const settleRes = await safeFetch(facilitatorUrl, {
+      method: 'POST',
+      timeoutMs: 8000,
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        payment: paymentHeader,
+        proof,
+        payTo,
+        amount,
+      }),
+    });
+
+    if (!settleRes.ok) {
+      await rollbackNonce();
+      if (settleRes.status >= 500) {
+        return {
+          ok: false,
+          status: 503,
+          error: 'X402_SETTLEMENT_UNAVAILABLE',
+          message: `Facilitator settlement temporarily unavailable (HTTP ${settleRes.status}).`,
+        };
+      }
+      return {
+        ok: false,
+        status: 402,
+        error: 'SETTLEMENT_FAILED',
+        message: `Facilitator settlement rejected with HTTP ${settleRes.status}`,
+      };
+    }
+
+    const settleBody = await settleRes.json().catch(() => null) as {
+      settled?: unknown;
+      success?: unknown;
+    } | null;
+
+    if (
+      !settleBody ||
+      typeof settleBody !== 'object' ||
+      Array.isArray(settleBody) ||
+      settleBody.settled === false ||
+      settleBody.success === false ||
+      (settleBody.settled !== true && settleBody.success !== true)
+    ) {
+      await rollbackNonce();
+      return {
+        ok: false,
+        status: 402,
+        error: 'SETTLEMENT_FAILED',
+        message: 'Facilitator did not confirm on-chain settlement.',
+      };
+    }
+
+    return { ok: true };
+  } catch (err) {
+    await rollbackNonce();
+    return {
+      ok: false,
+      status: 503,
+      error: 'X402_SETTLEMENT_UNAVAILABLE',
+      message: `Facilitator settlement request failed: ${err instanceof Error ? err.message : 'Unknown error'}`,
+    };
+  }
 }
 
 /**
@@ -234,9 +370,6 @@ export async function x402ChallengeRoute(c: Context): Promise<Response> {
     const resource = '/v1/x402/challenge';
     const configuredWallet = getConfiguredWallet(c.env);
     const demoAllowed = isUnsettledDemoAllowed(c.env);
-    const facilitatorUrl = typeof c.env?.X402_FACILITATOR_URL === 'string'
-      ? c.env.X402_FACILITATOR_URL.trim()
-      : '';
     const wallet = configuredWallet || (demoAllowed ? getWallet(c.env) : null);
 
     // Check for X-Payment header (payment proof from agent)
@@ -282,13 +415,14 @@ export async function x402ChallengeRoute(c: Context): Promise<Response> {
       }, 503);
     }
 
-    // Refuse minting tokens without on-chain facilitator settlement unless demo mode is explicitly opted in
-    if (!facilitatorUrl && !demoAllowed) {
+    // Validate facilitator availability & URL BEFORE verifying payment or storing nonces
+    const facilitatorConfig = resolveFacilitatorConfig(c.env);
+    if (!facilitatorConfig.ok) {
       return c.json({
         verified: false,
-        error: 'X402_SETTLEMENT_UNAVAILABLE',
-        message: 'On-chain x402 settlement facilitator (X402_FACILITATOR_URL) is not configured. Payment token minting is disabled.',
-      }, 503);
+        error: facilitatorConfig.error,
+        message: facilitatorConfig.message,
+      }, facilitatorConfig.status);
     }
 
     // Parse payment proof
@@ -323,51 +457,21 @@ export async function x402ChallengeRoute(c: Context): Promise<Response> {
       });
     }
 
-    // Confirm on-chain settlement via configured facilitator when present
-    if (facilitatorUrl) {
-      const urlCheck = validateExternalUrl(facilitatorUrl);
-      if (!urlCheck.valid) {
-        return c.json({
-          verified: false,
-          error: 'X402_SETTLEMENT_UNAVAILABLE',
-          message: 'Configured X402_FACILITATOR_URL is invalid.',
-        }, 503);
-      }
-
-      try {
-        const settleRes = await safeFetch(urlCheck.normalizedUrl, {
-          method: 'POST',
-          timeoutMs: 8000,
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify({
-            payment: paymentHeader,
-            proof,
-            payTo: wallet,
-            amount: VERIFICATION_PRICE_USDC_UNITS,
-          }),
-        });
-        if (!settleRes.ok) {
-          return c.json({
-            verified: false,
-            error: 'SETTLEMENT_FAILED',
-            message: `Facilitator settlement rejected with HTTP ${settleRes.status}`,
-          }, 402);
-        }
-        const settleBody = await settleRes.json().catch(() => ({})) as { settled?: boolean; success?: boolean };
-        if (!settleBody.settled && !settleBody.success) {
-          return c.json({
-            verified: false,
-            error: 'SETTLEMENT_FAILED',
-            message: 'Facilitator did not confirm on-chain settlement.',
-          }, 402);
-        }
-      } catch (err) {
-        return c.json({
-          verified: false,
-          error: 'X402_SETTLEMENT_UNAVAILABLE',
-          message: `Facilitator settlement request failed: ${err instanceof Error ? err.message : 'Unknown error'}`,
-        }, 503);
-      }
+    // Confirm on-chain settlement via configured facilitator (rolls back nonce on failure)
+    const settlement = await settleWithFacilitator({
+      facilitatorUrl: facilitatorConfig.facilitatorUrl,
+      paymentHeader,
+      proof,
+      payTo: wallet,
+      amount: VERIFICATION_PRICE_USDC_UNITS,
+      noncesKV: c.env.NONCES,
+    });
+    if (!settlement.ok) {
+      return c.json({
+        verified: false,
+        error: settlement.error,
+        message: settlement.message,
+      }, settlement.status);
     }
 
     // Security invariant: NEVER bind an unauthenticated ?app_id= or X-App-Id into
@@ -532,6 +636,16 @@ export async function agentOnlyX402Route(c: Context): Promise<Response> {
     });
   }
 
+  // Validate facilitator availability & URL BEFORE verifying payment or storing nonces
+  const facilitatorConfig = resolveFacilitatorConfig(c.env);
+  if (!facilitatorConfig.ok) {
+    return c.json({
+      verified: false,
+      error: facilitatorConfig.error,
+      message: facilitatorConfig.message,
+    }, facilitatorConfig.status);
+  }
+
   const proof = parsePaymentHeader(paymentHeader);
   if (!proof) {
     return c.json({
@@ -555,6 +669,23 @@ export async function agentOnlyX402Route(c: Context): Promise<Response> {
         buildPaymentRequiredDescriptor(resource, { payTo: wallet })
       ),
     });
+  }
+
+  // Confirm on-chain settlement via configured facilitator (rolls back nonce on failure)
+  const settlement = await settleWithFacilitator({
+    facilitatorUrl: facilitatorConfig.facilitatorUrl,
+    paymentHeader,
+    proof,
+    payTo: wallet,
+    amount: VERIFICATION_PRICE_USDC_UNITS,
+    noncesKV: c.env.NONCES,
+  });
+  if (!settlement.ok) {
+    return c.json({
+      verified: false,
+      error: settlement.error,
+      message: settlement.message,
+    }, settlement.status);
   }
 
   // ---- Both verified! ----
