@@ -255,10 +255,13 @@ export async function getReputationScore(
   appId: string
 ): Promise<ReputationResult> {
   try {
-    // Verify agent exists
+    // Verify agent exists and belongs to this app (prevents cross-app reputation leaks)
     const agentResult = await getTAPAgent(agents, agentId);
     if (!agentResult.success || !agentResult.agent) {
       return { success: false, error: 'Agent not found' };
+    }
+    if (agentResult.agent.app_id !== appId) {
+      return { success: false, error: 'Agent does not belong to this app' };
     }
 
     const data = await sessions.get(`reputation:${agentId}`, 'text');
@@ -396,7 +399,8 @@ export async function listReputationEvents(
   }
 ): Promise<EventListResult> {
   try {
-    const limit = Math.min(options?.limit ?? 50, 100);
+    const rawLimit = options?.limit ?? 50;
+    const limit = Math.max(1, Math.min(Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 50, 100));
 
     const indexKey = `reputation_events:${agentId}`;
     const indexData = await sessions.get(indexKey, 'text');

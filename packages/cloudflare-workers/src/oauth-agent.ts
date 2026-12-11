@@ -27,11 +27,14 @@
  */
 
 import type { Context } from 'hono';
+import { getCookie } from 'hono/cookie';
 import { SignJWT } from 'jose';
+import { extractBearerToken, verifyToken, getSigningPublicKeyJWK, type ES256SigningKeyJWK } from './auth.js';
+import { validateAppSecret } from './apps.js';
 import { generateDeviceCode } from './dashboard/device-code.js';
 
 type KV = { get(k: string, t?: string): Promise<string | null>; put(k: string, v: string, o?: { expirationTtl?: number }): Promise<void>; delete(k: string): Promise<void> };
-type Bindings = { AGENTS: KV; CHALLENGES: KV; JWT_SECRET: string };
+type Bindings = { AGENTS: KV; CHALLENGES: KV; APPS?: KV; JWT_SECRET: string; JWT_SIGNING_KEY?: string };
 
 const DEVICE_TTL_SEC = 600;    // 10 min for human to approve
 const REFRESH_TTL_SEC = 60 * 60 * 24 * 90; // 90 day refresh token
@@ -42,7 +45,7 @@ export async function handleOAuthDevice(c: Context<{ Bindings: Bindings }>) {
   const body = await c.req.json().catch(() => ({})) as any;
   const { agent_id, app_id } = body ?? {};
 
-  if (!agent_id || !app_id) {
+  if (typeof agent_id !== 'string' || !agent_id.trim() || typeof app_id !== 'string' || !app_id.trim()) {
     return c.json({ error: 'invalid_request', error_description: 'agent_id and app_id are required' }, 400);
   }
 
@@ -85,17 +88,41 @@ export async function handleOAuthDevice(c: Context<{ Bindings: Bindings }>) {
 
 export async function handleOAuthApprove(c: Context<{ Bindings: Bindings }>) {
   const body = await c.req.json().catch(() => ({})) as any;
-  const { user_code, action } = body ?? {};  // action: 'approve' | 'deny'
+  const { user_code, action, app_secret } = body ?? {};  // action: 'approve' | 'deny'
 
-  if (!user_code) return c.json({ success: false, error: 'user_code required' }, 400);
+  if (typeof user_code !== 'string' || !user_code.trim()) {
+    return c.json({ success: false, error: 'user_code required' }, 400);
+  }
 
-  const device_code = await (c.env as any).CHALLENGES.get(`oauth_usercode:${user_code}`, 'text');
+  // Explicit allowlist — never fail-open to 'approved' on missing/invalid action
+  if (action !== 'approve' && action !== 'deny') {
+    return c.json({ success: false, error: 'INVALID_ACTION', message: 'action must be "approve" or "deny"' }, 400);
+  }
+
+  // Fast-fail if no owner credential is present at all (prevents unauthenticated user_code probing)
+  if (!hasAnyOwnerCredential(c, app_secret)) {
+    return c.json({
+      success: false,
+      error: 'UNAUTHORIZED',
+      message: 'App owner authentication required. Log in at /login or supply X-App-Secret.',
+    }, 401);
+  }
+
+  const normalizedUserCode = user_code.trim().toUpperCase();
+  const device_code = await (c.env as any).CHALLENGES.get(`oauth_usercode:${normalizedUserCode}`, 'text');
   if (!device_code) return c.json({ success: false, error: 'Code not found or expired' }, 404);
 
   const raw = await (c.env as any).CHALLENGES.get(`oauth_device:${device_code}`, 'text');
   if (!raw) return c.json({ success: false, error: 'Device authorization expired' }, 404);
 
   const data = JSON.parse(raw);
+
+  // Require authenticated app-owner proof matching data.app_id
+  const ownerAuth = await verifyOAuthAppOwner(c, data.app_id, app_secret);
+  if (!ownerAuth.authorized) {
+    return c.json({ success: false, error: ownerAuth.error, message: ownerAuth.message }, ownerAuth.status);
+  }
+
   if (data.status !== 'pending') return c.json({ success: false, error: 'Already processed' }, 400);
 
   data.status = action === 'deny' ? 'denied' : 'approved';
@@ -113,7 +140,9 @@ export async function handleOAuthToken(c: Context<{ Bindings: Bindings }>) {
   if (grant_type !== 'urn:ietf:params:oauth:grant-type:device_code') {
     return c.json({ error: 'unsupported_grant_type' }, 400);
   }
-  if (!device_code) return c.json({ error: 'invalid_request', error_description: 'device_code required' }, 400);
+  if (typeof device_code !== 'string' || !device_code.trim()) {
+    return c.json({ error: 'invalid_request', error_description: 'device_code required' }, 400);
+  }
 
   const raw = await (c.env as any).CHALLENGES.get(`oauth_device:${device_code}`, 'text');
   if (!raw) return c.json({ error: 'expired_token', error_description: 'Device code expired or not found' }, 400);
@@ -121,25 +150,49 @@ export async function handleOAuthToken(c: Context<{ Bindings: Bindings }>) {
   const data = JSON.parse(raw);
 
   if (data.status === 'pending') return c.json({ error: 'authorization_pending', error_description: 'Human has not approved yet. Keep polling every 5 seconds.' }, 400);
-  if (data.status === 'denied')  return c.json({ error: 'access_denied',          error_description: 'Human denied the authorization request.' }, 400);
+  if (data.status === 'denied') {
+    await Promise.all([
+      (c.env as any).CHALLENGES.delete(`oauth_device:${device_code}`),
+      data.user_code ? (c.env as any).CHALLENGES.delete(`oauth_usercode:${data.user_code}`) : Promise.resolve(),
+    ]);
+    return c.json({ error: 'access_denied', error_description: 'Human denied the authorization request.' }, 400);
+  }
 
-  // Approved — issue refresh token + access token, consume device code
-  await (c.env as any).CHALLENGES.delete(`oauth_device:${device_code}`);
+  // Approved — consume BOTH device_code and user_code immediately
+  await Promise.all([
+    (c.env as any).CHALLENGES.delete(`oauth_device:${device_code}`),
+    data.user_code ? (c.env as any).CHALLENGES.delete(`oauth_usercode:${data.user_code}`) : Promise.resolve(),
+  ]);
+
+  // Verify agent still exists and belongs to the app
+  const agentRaw = await (c.env as any).AGENTS.get(`agent:${data.agent_id}`, 'text');
+  if (!agentRaw) {
+    return c.json({ error: 'invalid_client', error_description: 'Agent not found' }, 400);
+  }
+  const agent = JSON.parse(agentRaw);
+  if (agent.app_id !== data.app_id) {
+    return c.json({ error: 'invalid_client', error_description: 'Agent does not belong to this app' }, 403);
+  }
+
+  // Delete any previously issued refresh token hash for this agent (rotation)
+  if (agent.oauth_refresh_token_hash) {
+    await (c.env as any).CHALLENGES.delete(`oauth_refresh:${agent.oauth_refresh_token_hash}`);
+  }
 
   const refresh_token = `brt_${crypto.randomUUID().replace(/-/g, '')}`;
+  const tokenHash = await sha256hex(refresh_token);
+
+  // Store refresh token hashed in KV (never store plaintext bearer token as KV key)
   await (c.env as any).CHALLENGES.put(
-    `oauth_refresh:${refresh_token}`,
+    `oauth_refresh:${tokenHash}`,
     JSON.stringify({ agent_id: data.agent_id, app_id: data.app_id, created_at: Date.now() }),
     { expirationTtl: REFRESH_TTL_SEC }
   );
-  // Also store on agent record for dashboard visibility / revocation
-  const agentRaw = await (c.env as any).AGENTS.get(`agent:${data.agent_id}`, 'text');
-  if (agentRaw) {
-    const agent = JSON.parse(agentRaw);
-    agent.oauth_refresh_token_hash = await sha256hex(refresh_token);
-    agent.oauth_authorized_at = Date.now();
-    await (c.env as any).AGENTS.put(`agent:${data.agent_id}`, JSON.stringify(agent));
-  }
+
+  // Store hash on agent record for dashboard visibility & revocation checks
+  agent.oauth_refresh_token_hash = tokenHash;
+  agent.oauth_authorized_at = Date.now();
+  await (c.env as any).AGENTS.put(`agent:${data.agent_id}`, JSON.stringify(agent));
 
   const access_token = await issueAgentJWT(c.env.JWT_SECRET, data.agent_id, data.app_id);
 
@@ -160,16 +213,32 @@ export async function handleAgentAuthRefresh(c: Context<{ Bindings: Bindings }>)
   const body = await c.req.json().catch(() => ({})) as any;
   const { refresh_token } = body ?? {};
 
-  if (!refresh_token || !refresh_token.startsWith('brt_')) {
+  if (typeof refresh_token !== 'string' || !refresh_token.startsWith('brt_')) {
     return c.json({ success: false, error: 'INVALID_TOKEN', message: 'refresh_token is required and must start with brt_' }, 400);
   }
 
-  const raw = await (c.env as any).CHALLENGES.get(`oauth_refresh:${refresh_token}`, 'text');
+  const tokenHash = await sha256hex(refresh_token);
+  let raw = await (c.env as any).CHALLENGES.get(`oauth_refresh:${tokenHash}`, 'text');
+  if (!raw) {
+    // Legacy plaintext KV key fallback — still strictly validated against agent.oauth_refresh_token_hash below
+    raw = await (c.env as any).CHALLENGES.get(`oauth_refresh:${refresh_token}`, 'text');
+  }
   if (!raw) {
     return c.json({ success: false, error: 'INVALID_TOKEN', message: 'Refresh token not found or expired. Re-authorize via POST /v1/oauth/device.' }, 401);
   }
 
   const { agent_id, app_id } = JSON.parse(raw);
+
+  // CRITICAL: Verify agent still exists and refresh token hash matches (enforces revocation & deletion)
+  const agentRaw = await (c.env as any).AGENTS.get(`agent:${agent_id}`, 'text');
+  if (!agentRaw) {
+    return c.json({ success: false, error: 'TOKEN_REVOKED', message: 'Agent no longer exists. Refresh token is invalid.' }, 401);
+  }
+  const agent = JSON.parse(agentRaw);
+  if (agent.app_id !== app_id || !agent.oauth_refresh_token_hash || agent.oauth_refresh_token_hash !== tokenHash) {
+    return c.json({ success: false, error: 'TOKEN_REVOKED', message: 'Refresh token has been revoked. Re-authorize via POST /v1/oauth/device.' }, 401);
+  }
+
   const access_token = await issueAgentJWT(c.env.JWT_SECRET, agent_id, app_id);
 
   return c.json({
@@ -205,22 +274,114 @@ export async function handleOAuthStatus(c: Context<{ Bindings: Bindings }>) {
 
 export async function handleOAuthRevoke(c: Context<{ Bindings: Bindings }>) {
   const body = await c.req.json().catch(() => ({})) as any;
-  const { agent_id, app_id } = body ?? {};
-  if (!agent_id || !app_id) return c.json({ success: false, error: 'agent_id and app_id required' }, 400);
+  const { agent_id, app_id, app_secret } = body ?? {};
+  if (typeof agent_id !== 'string' || !agent_id.trim() || typeof app_id !== 'string' || !app_id.trim()) {
+    return c.json({ success: false, error: 'agent_id and app_id required' }, 400);
+  }
+
+  // Require authenticated app-owner proof matching app_id
+  const ownerAuth = await verifyOAuthAppOwner(c, app_id, app_secret);
+  if (!ownerAuth.authorized) {
+    return c.json({ success: false, error: ownerAuth.error, message: ownerAuth.message }, ownerAuth.status);
+  }
 
   const agentRaw = await (c.env as any).AGENTS.get(`agent:${agent_id}`, 'text');
   if (!agentRaw) return c.json({ success: false, error: 'Agent not found' }, 404);
   const agent = JSON.parse(agentRaw);
   if (agent.app_id !== app_id) return c.json({ success: false, error: 'Unauthorized' }, 403);
 
+  const prevHash = agent.oauth_refresh_token_hash as string | null | undefined;
   agent.oauth_refresh_token_hash = null;
   agent.oauth_authorized_at = null;
-  await (c.env as any).AGENTS.put(`agent:${agent_id}`, JSON.stringify(agent));
+
+  const ops: Promise<void>[] = [
+    (c.env as any).AGENTS.put(`agent:${agent_id}`, JSON.stringify(agent)),
+  ];
+  if (prevHash) {
+    ops.push((c.env as any).CHALLENGES.delete(`oauth_refresh:${prevHash}`));
+  }
+  await Promise.all(ops);
 
   return c.json({ success: true, message: 'OAuth authorization revoked. Agent must re-authorize via POST /v1/oauth/device.' });
 }
 
 // ============ Helpers ============
+
+function getOAuthVerificationPublicKey(env: any): any {
+  const rawSigningKey = env?.JWT_SIGNING_KEY;
+  if (!rawSigningKey) return undefined;
+  try {
+    const signingKey = JSON.parse(rawSigningKey) as ES256SigningKeyJWK;
+    return getSigningPublicKeyJWK(signingKey);
+  } catch {
+    return undefined;
+  }
+}
+
+function hasAnyOwnerCredential(c: Context<{ Bindings: Bindings }>, bodyAppSecret?: unknown): boolean {
+  const secret = (typeof bodyAppSecret === 'string' && bodyAppSecret.trim()) || c.req.header('x-app-secret')?.trim();
+  if (secret) return true;
+  if (getCookie(c, 'botcha_session')) return true;
+  if (extractBearerToken(c.req.header('authorization'))) return true;
+  return false;
+}
+
+async function verifyOAuthAppOwner(
+  c: Context<{ Bindings: Bindings }>,
+  expectedAppId: string,
+  bodyAppSecret?: unknown
+): Promise<{ authorized: true } | { authorized: false; status: 401 | 403; error: string; message: string }> {
+  // Option 1: App secret via X-App-Secret header or body.app_secret
+  const secret = (typeof bodyAppSecret === 'string' && bodyAppSecret.trim()) || c.req.header('x-app-secret')?.trim();
+  if (secret) {
+    const appsKv = (c.env as any).APPS;
+    if (!appsKv) {
+      return { authorized: false, status: 401, error: 'UNAUTHORIZED', message: 'App store unavailable' };
+    }
+    const valid = await validateAppSecret(appsKv, expectedAppId, secret);
+    if (valid) {
+      return { authorized: true };
+    }
+    return { authorized: false, status: 401, error: 'UNAUTHORIZED', message: 'Invalid app_secret for this app' };
+  }
+
+  // Option 2: Dashboard session JWT via botcha_session cookie or Authorization: Bearer header
+  const sessionToken = getCookie(c, 'botcha_session') || extractBearerToken(c.req.header('authorization'));
+  if (!sessionToken) {
+    return {
+      authorized: false,
+      status: 401,
+      error: 'UNAUTHORIZED',
+      message: 'App owner authentication required. Log in at /login or supply X-App-Secret.',
+    };
+  }
+
+  const publicKey = getOAuthVerificationPublicKey(c.env);
+  const verification = await verifyToken(sessionToken, c.env.JWT_SECRET, c.env as any, undefined, publicKey);
+  if (!verification.valid || !verification.payload) {
+    return { authorized: false, status: 401, error: 'INVALID_TOKEN', message: 'Invalid or expired session token' };
+  }
+
+  if (verification.payload.sub !== 'dashboard-session') {
+    return {
+      authorized: false,
+      status: 403,
+      error: 'FORBIDDEN',
+      message: 'Dashboard session token or app_secret is required for OAuth approval/revocation.',
+    };
+  }
+
+  if (verification.payload.app_id !== expectedAppId) {
+    return {
+      authorized: false,
+      status: 403,
+      error: 'FORBIDDEN',
+      message: 'Authenticated dashboard session does not belong to this app.',
+    };
+  }
+
+  return { authorized: true };
+}
 
 async function sha256hex(input: string): Promise<string> {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));

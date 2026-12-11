@@ -411,4 +411,109 @@ describe('Express botchaVerify middleware', () => {
       expect(res.status).not.toHaveBeenCalled();
     });
   });
+
+  describe('Security regressions (proxy headers, requireIp fail-closed, error propagation)', () => {
+    it('should not allow X-Forwarded-For with leading comma to bypass IP verification', async () => {
+      const token = await createTestToken({
+        sub: 'challenge-123',
+        type: 'botcha-verified',
+        jti: 'token-id-xff-bypass',
+        solveTime: 1500,
+        client_ip: '10.0.0.1',
+      });
+
+      const { req, res, next } = createMocks();
+      req.headers.authorization = `Bearer ${token}`;
+      req.headers['x-forwarded-for'] = ', 1.2.3.4';
+
+      const middleware = botchaVerify({
+        secret: TEST_SECRET,
+        requireIp: true,
+      });
+      await middleware(req, res, next);
+
+      expect(res.status).toHaveBeenCalledWith(401);
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'Unauthorized',
+        message: 'Client IP mismatch',
+      });
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    it('should fail closed when requireIp is true and no client IP can be determined', async () => {
+      const token = await createTestToken({
+        sub: 'challenge-123',
+        type: 'botcha-verified',
+        jti: 'token-id-no-ip',
+        solveTime: 1500,
+        client_ip: '10.0.0.1',
+      });
+
+      const { req, res, next } = createMocks();
+      req.headers.authorization = `Bearer ${token}`;
+      req.headers['x-forwarded-for'] = ',   ';
+      Object.defineProperty(req, 'ip', { value: '', writable: true });
+
+      const middleware = botchaVerify({
+        secret: TEST_SECRET,
+        requireIp: true,
+      });
+      await middleware(req, res, next);
+
+      expect(res.status).toHaveBeenCalledWith(401);
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'Unauthorized',
+        message: 'Client IP required for IP binding verification',
+      });
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    it('should ignore spoofed proxy headers when trustProxy is false', async () => {
+      const token = await createTestToken({
+        sub: 'challenge-123',
+        type: 'botcha-verified',
+        jti: 'token-id-spoof',
+        solveTime: 1500,
+        client_ip: '203.0.113.1',
+      });
+
+      const { req, res, next } = createMocks();
+      req.headers.authorization = `Bearer ${token}`;
+      req.headers['x-forwarded-for'] = '203.0.113.1';
+      Object.defineProperty(req, 'ip', { value: '198.51.100.5', writable: true });
+
+      const middleware = botchaVerify({
+        secret: TEST_SECRET,
+        requireIp: true,
+        trustProxy: false,
+      });
+      await middleware(req, res, next);
+
+      expect(res.status).toHaveBeenCalledWith(401);
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'Unauthorized',
+        message: 'Client IP mismatch',
+      });
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    it('should not swallow downstream errors thrown by next()', async () => {
+      const token = await createTestToken({
+        sub: 'challenge-123',
+        type: 'botcha-verified',
+        jti: 'token-id-next-err',
+        solveTime: 1500,
+      });
+
+      const { req, res } = createMocks();
+      req.headers.authorization = `Bearer ${token}`;
+      const failingNext = vi.fn(() => {
+        throw new Error('Downstream route failure');
+      }) as unknown as NextFunction;
+
+      const middleware = botchaVerify({ secret: TEST_SECRET });
+      await expect(middleware(req, res, failingNext)).rejects.toThrow('Downstream route failure');
+      expect(res.status).not.toHaveBeenCalled();
+    });
+  });
 });

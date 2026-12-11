@@ -77,35 +77,59 @@ export async function createAgent(
       created_at: Date.now(),
     };
 
-    // Get existing agent list for this app (if any)
-    let agentIds: string[] = [];
+    // Get existing agent list for this app (if any).
+    // Never overwrite the KV index if reading/parsing fails — that would wipe existing agents!
+    let agentIds: string[] | null = null;
     try {
       const existingList = await kv.get(`agents:${app_id}`, 'text');
       if (existingList) {
-        agentIds = JSON.parse(existingList);
+        const parsed = JSON.parse(existingList);
+        if (Array.isArray(parsed)) {
+          agentIds = parsed;
+        } else {
+          console.error(`Corrupted agent list for app ${app_id}; refusing to overwrite index`);
+        }
+      } else {
+        agentIds = [];
       }
     } catch (error) {
-      console.warn(`Failed to fetch existing agent list for app ${app_id}, starting fresh:`, error);
-      // Fail-open: Continue with empty list
+      console.error(`Failed to fetch existing agent list for app ${app_id}; refusing to overwrite index:`, error);
     }
 
-    // Add new agent_id to the list
-    agentIds.push(agent_id);
-
-    // Read tap-agents index too, keep both in sync
-    let tapAgentIds: string[] = [];
+    // Read tap-agents index too, keep both in sync — likewise never overwrite on read error
+    let tapAgentIds: string[] | null = null;
     try {
       const tapList = await kv.get(`app_agents:${app_id}`, 'text');
-      if (tapList) tapAgentIds = JSON.parse(tapList);
-    } catch {}
-    if (!tapAgentIds.includes(agent_id)) tapAgentIds.push(agent_id);
+      if (tapList) {
+        const parsed = JSON.parse(tapList);
+        if (Array.isArray(parsed)) {
+          tapAgentIds = parsed;
+        } else {
+          console.error(`Corrupted app_agents list for app ${app_id}; refusing to overwrite index`);
+        }
+      } else {
+        tapAgentIds = [];
+      }
+    } catch (error) {
+      console.error(`Failed to fetch existing app_agents list for app ${app_id}; refusing to overwrite index:`, error);
+    }
 
-    // Store agent record and update both index keys
-    await Promise.all([
+    // Store agent record and update only index keys that were safely read
+    const ops: Promise<void>[] = [
       kv.put(`agent:${agent_id}`, JSON.stringify(agent)),
-      kv.put(`agents:${app_id}`, JSON.stringify(agentIds)),
-      kv.put(`app_agents:${app_id}`, JSON.stringify(tapAgentIds)),
-    ]);
+    ];
+
+    if (agentIds !== null) {
+      if (!agentIds.includes(agent_id)) agentIds.push(agent_id);
+      ops.push(kv.put(`agents:${app_id}`, JSON.stringify(agentIds)));
+    }
+
+    if (tapAgentIds !== null) {
+      if (!tapAgentIds.includes(agent_id)) tapAgentIds.push(agent_id);
+      ops.push(kv.put(`app_agents:${app_id}`, JSON.stringify(tapAgentIds)));
+    }
+
+    await Promise.all(ops);
 
     return agent;
   } catch (error) {

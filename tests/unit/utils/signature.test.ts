@@ -19,6 +19,19 @@ describe('Signature Utils', () => {
       expect(isTrustedProvider('https://notanthropic.net/phishing')).toBe(false);
     });
 
+    test('rejects domain-suffix bypass attempts like evilopenai.com', () => {
+      expect(isTrustedProvider('https://evilopenai.com/directory')).toBe(false);
+      expect(isTrustedProvider('https://myanthropic.com/directory')).toBe(false);
+      expect(isTrustedProvider('https://fake-openclaw.ai/directory')).toBe(false);
+      expect(isTrustedProvider('https://sub.openai.com/directory')).toBe(true);
+    });
+
+    test('rejects non-HTTPS URLs even for trusted hostnames', () => {
+      expect(isTrustedProvider('http://openai.com/directory')).toBe(false);
+      expect(isTrustedProvider('http://api.anthropic.com/agents/123')).toBe(false);
+      expect(isTrustedProvider('http://openclaw.ai/directory')).toBe(false);
+    });
+
     test('handles invalid URLs gracefully', () => {
       expect(isTrustedProvider('not-a-url')).toBe(false);
       expect(isTrustedProvider('ftp://invalid')).toBe(false);
@@ -132,6 +145,81 @@ describe('Signature Utils', () => {
       expect(result).toHaveProperty('error');
       expect(result.valid).toBe(false);
       expect(typeof result.error).toBe('string');
+    });
+
+    test('blocks SSRF URLs (http, localhost, private IPv4, metadata, IPv6) without calling fetch', async () => {
+      const originalFetch = globalThis.fetch;
+      const fetchMock = vi.fn();
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      (globalThis as typeof globalThis & { fetch: typeof fetchMock }).fetch = fetchMock;
+
+      const blockedUrls = [
+        'http://openai.com/.well-known/directory',
+        'https://localhost/directory',
+        'https://127.0.0.1/directory',
+        'https://169.254.169.254/latest/meta-data/',
+        'https://10.0.0.1/internal',
+        'https://192.168.1.1/internal',
+        'https://[::1]/directory',
+        'https://metadata.google.internal/computeMetadata/v1/',
+        'https://user:pass@openai.com/directory',
+      ];
+
+      try {
+        for (const url of blockedUrls) {
+          const result = await verifyWebBotAuth(
+            {
+              'signature-agent': url,
+              'signature': 'sig1=:abc123:',
+              'signature-input': 'sig1=("@method" "@path");keyid="key-1"',
+            },
+            'GET',
+            '/api/challenge'
+          );
+
+          expect(result.valid).toBe(false);
+          expect(result.error).toContain('Could not fetch agent directory');
+        }
+        expect(fetchMock).not.toHaveBeenCalled();
+      } finally {
+        (globalThis as typeof globalThis & { fetch: typeof originalFetch }).fetch = originalFetch;
+        errorSpy.mockRestore();
+      }
+    });
+
+    test('rejects expired Signature-Input timestamps', async () => {
+      const originalFetch = globalThis.fetch;
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          agent: 'test-agent',
+          provider: 'openai.com',
+          keys: [{ id: 'key-1', publicKey: 'unused', algorithm: 'ecdsa-p256-sha256' }],
+        }),
+      });
+      (globalThis as typeof globalThis & { fetch: typeof fetchMock }).fetch = fetchMock;
+
+      try {
+        const past = Math.floor(Date.now() / 1000) - 600;
+        const result = await verifyWebBotAuth(
+          {
+            'signature-agent': 'https://agent-expiry-test.example/dir',
+            'signature': 'sig1=:abc123:',
+            'signature-input': `sig1=("@method" "@path");keyid="key-1";created=${past - 60};expires=${past}`,
+          },
+          'GET',
+          '/api/challenge'
+        );
+
+        expect(result.valid).toBe(false);
+        expect(result.error).toContain('expired');
+        expect(fetchMock).toHaveBeenCalledWith(
+          'https://agent-expiry-test.example/dir',
+          expect.objectContaining({ redirect: 'manual' })
+        );
+      } finally {
+        (globalThis as typeof globalThis & { fetch: typeof originalFetch }).fetch = originalFetch;
+      }
     });
   });
 });

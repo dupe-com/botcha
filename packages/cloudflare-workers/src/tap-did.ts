@@ -12,6 +12,8 @@
  *   - did:web method: https://w3c-ccg.github.io/did-web/
  */
 
+import { safeFetch, validateExternalUrl } from './safe-fetch.js';
+
 // ============ TYPES ============
 
 export interface VerificationMethod {
@@ -213,7 +215,7 @@ export function parseDID(did: string): DIDParseResult {
  * Returns null if the DID cannot be converted to a valid URL.
  */
 export function didWebToUrl(did: string): string | null {
-  if (!did.startsWith('did:web:')) return null;
+  if (typeof did !== 'string' || !did.startsWith('did:web:')) return null;
 
   const suffix = did.slice('did:web:'.length);
   if (!suffix) return null;
@@ -223,19 +225,55 @@ export function didWebToUrl(did: string): string | null {
   const parts = suffix.split(':');
 
   // Decode only the first segment (the host/domain — may have %3A for port)
-  const host = decodeURIComponent(parts[0]);
-  if (!host) return null;
+  let host: string;
+  try {
+    host = decodeURIComponent(parts[0]);
+  } catch {
+    return null;
+  }
 
+  // Reject empty host or any host containing URL-smuggling / control characters
+  if (!host || /[/\\?#@\s\x00-\x1f\x7f]/.test(host)) {
+    return null;
+  }
+
+  let url: string;
   if (parts.length === 1) {
     // Simple domain (possibly with decoded port): did:web:example.com or did:web:example.com%3A8080
-    return `https://${host}/.well-known/did.json`;
+    url = `https://${host}/.well-known/did.json`;
   } else {
     // Path-based: did:web:example.com:path:to:resource
     // → https://example.com/path/to/resource/did.json
-    const pathSegments = parts.slice(1).map(decodeURIComponent);
+    const pathSegments: string[] = [];
+    for (const rawSeg of parts.slice(1)) {
+      let seg: string;
+      try {
+        seg = decodeURIComponent(rawSeg);
+      } catch {
+        return null;
+      }
+      if (
+        !seg ||
+        seg === '.' ||
+        seg === '..' ||
+        /[/\\?#\s\x00-\x1f\x7f]/.test(seg)
+      ) {
+        return null;
+      }
+      pathSegments.push(seg);
+    }
     const path = pathSegments.join('/');
-    return `https://${host}/${path}/did.json`;
+    url = `https://${host}/${path}/did.json`;
   }
+
+  // Validate against SSRF (private/loopback/IPv6/metadata hosts, invalid ports, creds).
+  // allowSelf: true permits generating canonical did:web:botcha.ai URLs (resolved locally);
+  // outbound fetch in resolveDIDWeb enforces allowSelf: false.
+  const check = validateExternalUrl(url, { allowSelf: true });
+  if (!check.valid) return null;
+  if (check.url.search || check.url.hash) return null;
+
+  return url;
 }
 
 // ============ DID:WEB RESOLUTION ============
@@ -273,7 +311,9 @@ export async function resolveDIDWeb(did: string): Promise<DIDResolutionResult> {
   // We still attempt the fetch to allow staging/dev environments to work.
 
   try {
-    const response = await fetch(url, {
+    const response = await safeFetch(url, {
+      timeoutMs: 5000,
+      allowSelf: false,
       headers: {
         Accept: 'application/did+ld+json, application/json',
         'User-Agent': 'BOTCHA-DID-Resolver/1.0 (+https://botcha.ai)',
@@ -288,11 +328,19 @@ export async function resolveDIDWeb(did: string): Promise<DIDResolutionResult> {
       );
     }
 
-    const contentType = response.headers.get('content-type') || 'application/json';
-    const doc = (await response.json()) as DIDDocument;
+    const doc = (await response.json()) as DIDDocument | null;
 
-    // Validate that the resolved document's `id` matches the requested DID
-    if (doc.id && doc.id !== did) {
+    // Require a valid DID Document object with a string `id` matching the requested DID
+    // (never reflect arbitrary non-DID JSON payloads).
+    if (!doc || typeof doc !== 'object' || typeof doc.id !== 'string' || !doc.id) {
+      return buildError(
+        'invalidDidDocument',
+        'Resolved document is missing required string "id" field',
+        startTime
+      );
+    }
+
+    if (doc.id !== did) {
       return buildError(
         'invalidDid',
         `DID Document id mismatch: expected "${did}", got "${doc.id}"`,
@@ -311,9 +359,13 @@ export async function resolveDIDWeb(did: string): Promise<DIDResolutionResult> {
       didDocumentMetadata: {},
     };
   } catch (error) {
+    const message = error instanceof Error ? error.message : 'Fetch failed';
+    if (message.startsWith('SSRF_BLOCKED:')) {
+      return buildError('invalidDid', message, startTime);
+    }
     return buildError(
       'internalError',
-      error instanceof Error ? error.message : 'Fetch failed',
+      message,
       startTime
     );
   }

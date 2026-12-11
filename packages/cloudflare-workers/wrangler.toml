@@ -12,7 +12,7 @@ routes = [
 
 # Environment variables
 [vars]
-BOTCHA_VERSION = "0.24.0"
+BOTCHA_VERSION = "0.24.1"
 BOTCHA_INTERNAL_APP_ID = "app_18c27735e31b61f5"
 BOTCHA_BASE_URL = "https://botcha.ai"
 # JWT_SECRET is stored securely via: wrangler secret put JWT_SECRET
@@ -80,7 +80,13 @@ local_protocol = "http"
 
 # ─── Preview environments (one worker per PR) ────────────────────────────────
 # Deployed as botcha-pr-{number}.{account}.workers.dev
-# Uses production KV namespaces (isolated by agent/app keys, not buckets)
+# Uses isolated preview KV namespaces (NEVER bind production KV IDs here).
+# Provision preview KV namespaces with:
+#   wrangler kv namespace create <BINDING> --env preview
+# Configure their IDs via GitHub Actions repository variables:
+#   PREVIEW_KV_CHALLENGES_ID, PREVIEW_KV_RATE_LIMITS_ID, PREVIEW_KV_APPS_ID,
+#   PREVIEW_KV_AGENTS_ID, PREVIEW_KV_SESSIONS_ID, PREVIEW_KV_NONCES_ID,
+#   PREVIEW_KV_INVOICES_ID
 # No route bindings — workers.dev only
 [env.preview]
 workers_dev = true
@@ -88,7 +94,7 @@ routes = []  # Override prod routes — preview uses workers.dev only
 
 [env.preview.vars]
 BOTCHA_VERSION = "preview"
-BOTCHA_INTERNAL_APP_ID = "app_18c27735e31b61f5"
+BOTCHA_INTERNAL_APP_ID = "app_preview_internal"
 BOTCHA_ENV = "preview"
 # Preview auth secrets are synced in CI from GitHub Actions secrets:
 #   PREVIEW_JWT_SECRET
@@ -96,31 +102,31 @@ BOTCHA_ENV = "preview"
 
 [[env.preview.kv_namespaces]]
 binding = "CHALLENGES"
-id = "1bbfbe23060a450f996a587a36501a65"
+id = "REPLACE_WITH_PREVIEW_CHALLENGES_KV_ID"
 
 [[env.preview.kv_namespaces]]
 binding = "RATE_LIMITS"
-id = "c45e9f02ad104ad98d00699db3ad258c"
+id = "REPLACE_WITH_PREVIEW_RATE_LIMITS_KV_ID"
 
 [[env.preview.kv_namespaces]]
 binding = "APPS"
-id = "18d9da1e11364a7b981061c6b01f4855"
+id = "REPLACE_WITH_PREVIEW_APPS_KV_ID"
 
 [[env.preview.kv_namespaces]]
 binding = "AGENTS"
-id = "8107336e9e8c418b895c4134a53037fd"
+id = "REPLACE_WITH_PREVIEW_AGENTS_KV_ID"
 
 [[env.preview.kv_namespaces]]
 binding = "SESSIONS"
-id = "268aa950ddec41e78d88e78526eaaa44"
+id = "REPLACE_WITH_PREVIEW_SESSIONS_KV_ID"
 
 [[env.preview.kv_namespaces]]
 binding = "NONCES"
-id = "b449ba37133b4e59b3e29b72872f7289"
+id = "REPLACE_WITH_PREVIEW_NONCES_KV_ID"
 
 [[env.preview.kv_namespaces]]
 binding = "INVOICES"
-id = "043e1f7ab0454962b1bcf2bda9280833"
+id = "REPLACE_WITH_PREVIEW_INVOICES_KV_ID"
 
 [[env.preview.analytics_engine_datasets]]
 binding = "ANALYTICS"

@@ -19,7 +19,7 @@ import {
   type ES256SigningKeyJWK,
   type BotchaTokenPayload,
 } from './auth.js'
-import { TAP_ALLOWED_TOKEN_TYPES } from './tap-auth-helpers.js'
+import { TAP_ALLOWED_TOKEN_TYPES, validateAppOwnerAccess } from './tap-auth-helpers.js'
 import {
   issueEAT,
   buildOIDCAgentClaims,
@@ -553,21 +553,46 @@ export async function agentGrantStatusRoute(c: Context) {
  */
 export async function agentGrantResolveRoute(c: Context) {
   try {
-    const auth = await verifyBotchaToken(c, true)
-    if (!auth.ok || !auth.payload) {
-      return c.json(
-        {
-          success: false,
-          error: auth.error,
-          message: 'Valid BOTCHA Bearer token required to resolve grants',
-        },
-        (auth.status || 401) as 401 | 403
-      )
-    }
-
     const grantId = c.req.param('id')
     if (!grantId) {
       return c.json({ success: false, error: 'MISSING_GRANT_ID' }, 400)
+    }
+
+    // Require app-owner / human-operator credentials (dashboard-session JWT or X-App-Secret).
+    // Agent tokens (botcha-agent-identity) and ordinary challenge tokens (botcha-verified
+    // without sub === 'dashboard-session') MUST NOT be able to self-approve HITL grants.
+    const hasAppSecret = Boolean(c.req.header('x-app-secret')?.trim())
+    const hasBearer = Boolean(extractBearerToken(c.req.header('authorization')))
+    const hasCookie = (c.req.header('cookie') || '').includes('botcha_session=')
+
+    if (!hasAppSecret && !hasBearer && !hasCookie) {
+      return c.json(
+        {
+          success: false,
+          error: 'UNAUTHORIZED',
+          message: 'App owner credentials (dashboard session or X-App-Secret) are required to resolve HITL grants.',
+        },
+        401
+      )
+    }
+
+    // If authenticating via Bearer/cookie (not X-App-Secret), reject non-owner tokens immediately
+    let ownerAppId: string | undefined
+    if (!hasAppSecret) {
+      const ownerAccess = await validateAppOwnerAccess(c)
+      if (!ownerAccess.valid || !ownerAccess.appId) {
+        return c.json(
+          {
+            success: false,
+            error: ownerAccess.error || 'APP_OWNER_REQUIRED',
+            message:
+              ownerAccess.message ||
+              'Human operator / app-owner credentials (dashboard session or X-App-Secret) are required to resolve HITL grants. Agents cannot self-approve grants.',
+          },
+          (ownerAccess.status || 403) as 401 | 403
+        )
+      }
+      ownerAppId = ownerAccess.appId
     }
 
     const body = await c.req.json().catch(() => ({}))
@@ -599,7 +624,35 @@ export async function agentGrantResolveRoute(c: Context) {
         404
       )
     }
-    if (!grantOwnedByApp(grant.app_id, auth.payload.app_id)) {
+
+    // If authenticating via X-App-Secret, validate against grant.app_id (and any supplied app_id)
+    if (hasAppSecret) {
+      const suppliedAppId = c.req.query('app_id') || c.req.header('x-app-id') || undefined
+      if (suppliedAppId && suppliedAppId !== grant.app_id) {
+        return c.json(
+          {
+            success: false,
+            error: 'FORBIDDEN',
+            message: 'Grant does not belong to your app',
+          },
+          403
+        )
+      }
+      const ownerAccess = await validateAppOwnerAccess(c, grant.app_id)
+      if (!ownerAccess.valid) {
+        return c.json(
+          {
+            success: false,
+            error: ownerAccess.error || 'UNAUTHORIZED',
+            message: ownerAccess.message || 'Invalid app-owner credentials',
+          },
+          (ownerAccess.status || 401) as 401 | 403 | 400
+        )
+      }
+      ownerAppId = ownerAccess.appId
+    }
+
+    if (!grantOwnedByApp(grant.app_id, ownerAppId)) {
       return c.json(
         {
           success: false,

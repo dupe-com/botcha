@@ -32,6 +32,40 @@ const METHOD_ICONS: Record<BadgeMethod, string> = {
   'hybrid-challenge': '🔥',
 };
 
+const DEFAULT_BADGE_METHOD: BadgeMethod = 'standard-challenge';
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function resolveBadgeMethod(method: unknown): BadgeMethod {
+  return typeof method === 'string' && Object.prototype.hasOwnProperty.call(METHOD_COLORS, method)
+    ? (method as BadgeMethod)
+    : DEFAULT_BADGE_METHOD;
+}
+
+function sanitizeSolveTimeMs(solveTimeMs: unknown): number | undefined {
+  if (typeof solveTimeMs === 'number' && Number.isFinite(solveTimeMs) && solveTimeMs >= 0) {
+    return Math.round(solveTimeMs);
+  }
+  return undefined;
+}
+
+function safeVerifiedDate(verifiedAt: unknown): Date {
+  if (typeof verifiedAt === 'number' && Number.isFinite(verifiedAt)) {
+    const d = new Date(verifiedAt);
+    if (!Number.isNaN(d.getTime())) {
+      return d;
+    }
+  }
+  return new Date(0);
+}
+
 /**
  * Generate an SVG badge image
  */
@@ -39,13 +73,23 @@ export function generateBadgeSvg(
   payload: BadgePayload,
   options: BadgeImageOptions = {}
 ): string {
-  const { width = 400, height = 120 } = options;
-  const colors = METHOD_COLORS[payload.method];
-  const label = METHOD_LABELS[payload.method];
-  const icon = METHOD_ICONS[payload.method];
+  const width =
+    typeof options.width === 'number' && Number.isFinite(options.width) && options.width > 0
+      ? Math.round(options.width)
+      : 400;
+  const height =
+    typeof options.height === 'number' && Number.isFinite(options.height) && options.height > 0
+      ? Math.round(options.height)
+      : 120;
 
-  const verifiedDate = new Date(payload.verifiedAt).toISOString().split('T')[0];
-  const solveTimeText = payload.solveTimeMs ? `${payload.solveTimeMs}ms` : '';
+  const safeMethod = resolveBadgeMethod(payload.method);
+  const colors = METHOD_COLORS[safeMethod];
+  const label = escapeXml(METHOD_LABELS[safeMethod]);
+  const icon = escapeXml(METHOD_ICONS[safeMethod]);
+
+  const verifiedDate = escapeXml(safeVerifiedDate(payload.verifiedAt).toISOString().split('T')[0]);
+  const safeSolveTime = sanitizeSolveTimeMs(payload.solveTimeMs);
+  const solveTimeText = safeSolveTime !== undefined ? escapeXml(`${safeSolveTime}ms`) : '';
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
   <defs>
@@ -115,10 +159,13 @@ export function generateBadgeSvg(
  * Generate an HTML verification page
  */
 export function generateBadgeHtml(payload: BadgePayload, badgeId: string): string {
-  const colors = METHOD_COLORS[payload.method];
-  const label = METHOD_LABELS[payload.method];
-  const icon = METHOD_ICONS[payload.method];
-  const verifiedDate = new Date(payload.verifiedAt).toLocaleString();
+  const safeMethod = resolveBadgeMethod(payload.method);
+  const colors = METHOD_COLORS[safeMethod];
+  const label = escapeXml(METHOD_LABELS[safeMethod]);
+  const icon = escapeXml(METHOD_ICONS[safeMethod]);
+  const verifiedDate = escapeXml(safeVerifiedDate(payload.verifiedAt).toLocaleString());
+  const safeSolveTime = sanitizeSolveTimeMs(payload.solveTimeMs);
+  const encodedBadgeId = encodeURIComponent(String(badgeId));
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -128,12 +175,12 @@ export function generateBadgeHtml(payload: BadgePayload, badgeId: string): strin
   <title>BOTCHA Badge Verification</title>
   <meta name="description" content="Verified AI agent badge from BOTCHA">
   <meta property="og:title" content="BOTCHA Verified - ${label}">
-  <meta property="og:description" content="This AI agent passed the BOTCHA verification${payload.solveTimeMs ? ` in ${payload.solveTimeMs}ms` : ''}.">
-  <meta property="og:image" content="https://botcha.ai/badge/${encodeURIComponent(badgeId)}/image">
+  <meta property="og:description" content="This AI agent passed the BOTCHA verification${safeSolveTime !== undefined ? ` in ${safeSolveTime}ms` : ''}.">
+  <meta property="og:image" content="https://botcha.ai/badge/${encodedBadgeId}/image">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="BOTCHA Verified - ${label}">
   <meta name="twitter:description" content="This AI agent passed the BOTCHA verification.">
-  <meta name="twitter:image" content="https://botcha.ai/badge/${encodeURIComponent(badgeId)}/image">
+  <meta name="twitter:image" content="https://botcha.ai/badge/${encodedBadgeId}/image">
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
@@ -246,12 +293,12 @@ export function generateBadgeHtml(payload: BadgePayload, badgeId: string): strin
       <div class="details">
         <div class="detail-row">
           <span class="detail-label">Method</span>
-          <span class="detail-value">${payload.method}</span>
+          <span class="detail-value">${escapeXml(safeMethod)}</span>
         </div>
-        ${payload.solveTimeMs ? `
+        ${safeSolveTime !== undefined ? `
         <div class="detail-row">
           <span class="detail-label">Solve Time</span>
-          <span class="solve-time">${payload.solveTimeMs}ms</span>
+          <span class="solve-time">${safeSolveTime}ms</span>
         </div>
         ` : ''}
         <div class="detail-row">

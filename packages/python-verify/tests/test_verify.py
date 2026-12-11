@@ -135,3 +135,167 @@ def test_verify_token_missing_required_fields(secret):
 
     assert result.valid is False
     assert result.error is not None
+
+
+def test_verify_token_with_aud_when_no_audience_required(valid_token_with_audience, secret):
+    """Token carrying an aud claim should succeed when options.audience is None."""
+    result = verify_botcha_token(valid_token_with_audience, secret)
+
+    assert result.valid is True
+    assert result.payload is not None
+    assert result.payload.aud == "https://api.example.com"
+
+
+def _generate_ec_keypair():
+    """Generate an ES256 (P-256) keypair for JWKS verification tests."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    public_key = private_key.public_key()
+    return private_key, public_key
+
+
+def test_jwks_dual_mode_enforces_issuer(secret):
+    """Dual-mode (jwks_url + secret) must enforce iss == 'botcha.ai' for JWKS-verified tokens."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    private_key, public_key = _generate_ec_keypair()
+    mock_client = SimpleNamespace(
+        get_signing_key_from_jwt=lambda _tok: SimpleNamespace(key=public_key)
+    )
+
+    bad_iss_token = jwt.encode(
+        {
+            "sub": "challenge-dual-1",
+            "iss": "evil.example",
+            "iat": datetime.now(timezone.utc),
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
+            "jti": "jti-dual-1",
+            "type": "botcha-verified",
+            "solveTime": 100,
+        },
+        private_key,
+        algorithm="ES256",
+    )
+
+    missing_iss_token = jwt.encode(
+        {
+            "sub": "challenge-dual-2",
+            "iat": datetime.now(timezone.utc),
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
+            "jti": "jti-dual-2",
+            "type": "botcha-verified",
+            "solveTime": 100,
+        },
+        private_key,
+        algorithm="ES256",
+    )
+
+    good_iss_token = jwt.encode(
+        {
+            "sub": "challenge-dual-3",
+            "iss": "botcha.ai",
+            "iat": datetime.now(timezone.utc),
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
+            "jti": "jti-dual-3",
+            "type": "botcha-verified",
+            "solveTime": 100,
+        },
+        private_key,
+        algorithm="ES256",
+    )
+
+    opts = VerifyOptions(jwks_url="https://botcha.ai/.well-known/jwks")
+    with patch("botcha_verify.verify._get_jwks_client", return_value=mock_client):
+        res_bad = verify_botcha_token(bad_iss_token, secret=secret, options=opts)
+        assert res_bad.valid is False
+        assert "issuer" in (res_bad.error or "").lower()
+
+        res_missing = verify_botcha_token(missing_iss_token, secret=secret, options=opts)
+        assert res_missing.valid is False
+        assert "issuer" in (res_missing.error or "").lower()
+
+        res_good = verify_botcha_token(good_iss_token, secret=secret, options=opts)
+        assert res_good.valid is True
+        assert res_good.payload is not None
+        assert res_good.payload.sub == "challenge-dual-3"
+
+
+def test_jwks_dual_mode_does_not_swallow_expired_or_invalid_audience(secret):
+    """ExpiredSignatureError and InvalidAudienceError from JWKS must not fall back to secret."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    private_key, public_key = _generate_ec_keypair()
+    mock_client = SimpleNamespace(
+        get_signing_key_from_jwt=lambda _tok: SimpleNamespace(key=public_key)
+    )
+
+    expired_es256 = jwt.encode(
+        {
+            "sub": "challenge-exp",
+            "iss": "botcha.ai",
+            "iat": datetime.now(timezone.utc) - timedelta(minutes=10),
+            "exp": datetime.now(timezone.utc) - timedelta(minutes=5),
+            "jti": "jti-exp-es256",
+            "type": "botcha-verified",
+            "solveTime": 100,
+        },
+        private_key,
+        algorithm="ES256",
+    )
+
+    wrong_aud_es256 = jwt.encode(
+        {
+            "sub": "challenge-aud",
+            "iss": "botcha.ai",
+            "aud": "https://other.example.com",
+            "iat": datetime.now(timezone.utc),
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
+            "jti": "jti-aud-es256",
+            "type": "botcha-verified",
+            "solveTime": 100,
+        },
+        private_key,
+        algorithm="ES256",
+    )
+
+    with patch("botcha_verify.verify._get_jwks_client", return_value=mock_client), patch(
+        "botcha_verify.verify._decode_with_secret"
+    ) as secret_mock:
+        res_exp = verify_botcha_token(
+            expired_es256,
+            secret=secret,
+            options=VerifyOptions(jwks_url="https://botcha.ai/.well-known/jwks"),
+        )
+        assert res_exp.valid is False
+        assert "expired" in (res_exp.error or "").lower()
+        secret_mock.assert_not_called()
+
+        res_aud = verify_botcha_token(
+            wrong_aud_es256,
+            secret=secret,
+            options=VerifyOptions(
+                jwks_url="https://botcha.ai/.well-known/jwks",
+                audience="https://api.example.com",
+            ),
+        )
+        assert res_aud.valid is False
+        assert "audience" in (res_aud.error or "").lower()
+        secret_mock.assert_not_called()
+
+
+def test_jwks_only_rejects_hs256_tokens(valid_token, secret):
+    """JWKS-only mode must only accept ES256 and reject HS256 tokens."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    mock_client = SimpleNamespace(
+        get_signing_key_from_jwt=lambda _tok: SimpleNamespace(key=secret)
+    )
+    opts = VerifyOptions(jwks_url="https://botcha.ai/.well-known/jwks")
+    with patch("botcha_verify.verify._get_jwks_client", return_value=mock_client):
+        result = verify_botcha_token(valid_token, options=opts)
+        assert result.valid is False
+        assert result.error is not None

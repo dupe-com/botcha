@@ -1,5 +1,6 @@
 """Django middleware for BOTCHA token verification."""
 
+import posixpath
 from typing import Callable, Optional, List
 
 try:
@@ -121,6 +122,28 @@ class BotchaVerifyMiddleware:
 
         return self.get_response(request)
 
+    @staticmethod
+    def _normalize_path(path: str) -> str:
+        """Normalize a URL path to collapse duplicate slashes and dot segments."""
+        if not path:
+            return "/"
+        has_trailing_slash = path.endswith("/") and len(path) > 1
+        normalized = posixpath.normpath(path)
+        if has_trailing_slash and not normalized.endswith("/"):
+            normalized += "/"
+        return normalized
+
+    @classmethod
+    def _matches_path_prefix(cls, path: str, prefix: str) -> bool:
+        """Check whether path matches prefix on a path-segment boundary."""
+        if not prefix:
+            return False
+        if prefix == "/":
+            return path.startswith("/")
+        if prefix.endswith("/"):
+            return path.startswith(prefix)
+        return path == prefix or path.startswith(prefix + "/")
+
     def _should_verify_path(self, path: str) -> bool:
         """
         Check if path should be verified.
@@ -131,14 +154,16 @@ class BotchaVerifyMiddleware:
         Returns:
             True if path should be verified, False otherwise
         """
-        # Check excluded paths first
+        normalized_path = self._normalize_path(path)
+
+        # Check excluded paths first (segment-boundary aware)
         for excluded in self.excluded_paths:
-            if path.startswith(excluded):
+            if self._matches_path_prefix(normalized_path, excluded):
                 return False
 
-        # Check protected paths
+        # Check protected paths (segment-boundary aware)
         for protected in self.protected_paths:
-            if path.startswith(protected):
+            if self._matches_path_prefix(normalized_path, protected):
                 return True
 
         return False

@@ -1271,6 +1271,15 @@ describe('TAP Routes - createTAPSessionRoute', () => {
 describe('TAP Routes - getTAPSessionRoute', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockExtractBearerToken.mockReturnValue('mock-jwt-token');
+    mockVerifyToken.mockResolvedValue({
+      valid: true,
+      payload: {
+        type: 'botcha-agent-identity',
+        app_id: TEST_APP_ID,
+        agent_id: TEST_AGENT_ID,
+      },
+    });
   });
 
   test('should return session successfully', async () => {

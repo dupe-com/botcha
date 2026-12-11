@@ -2,8 +2,25 @@
  * Tests for core BOTCHA token verification
  */
 
-import { describe, it, expect, beforeAll } from 'vitest';
-import { SignJWT } from 'jose';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
+import { SignJWT, generateKeyPair, exportJWK, createLocalJWKSet } from 'jose';
+import type { JSONWebKeySet } from 'jose';
+
+let mockJwksSet: JSONWebKeySet | null = null;
+
+vi.mock('jose', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('jose')>();
+  return {
+    ...actual,
+    createRemoteJWKSet: vi.fn((url: URL, options?: any) => {
+      if (mockJwksSet) {
+        return actual.createLocalJWKSet(mockJwksSet);
+      }
+      return actual.createRemoteJWKSet(url, options);
+    }),
+  };
+});
+
 import { verifyBotchaToken, extractBearerToken } from '../src/index.js';
 import type { BotchaVerifyOptions } from '../src/types.js';
 
@@ -325,6 +342,214 @@ describe('verifyBotchaToken', () => {
 
       // Should succeed despite revocation check failure (fail-open)
       expect(result.valid).toBe(true);
+    });
+  });
+
+  describe('Security regressions (JWKS, dual-mode iss, requireIp, array aud)', () => {
+    let es256PrivateKey: Awaited<ReturnType<typeof generateKeyPair>>['privateKey'];
+    let jwksPayload: { keys: any[] };
+
+    beforeAll(async () => {
+      const pair = await generateKeyPair('ES256');
+      es256PrivateKey = pair.privateKey;
+      const publicJwk = await exportJWK(pair.publicKey);
+      publicJwk.kid = 'botcha-test-key-1';
+      publicJwk.alg = 'ES256';
+      publicJwk.use = 'sig';
+      jwksPayload = { keys: [publicJwk] };
+    });
+
+    async function createES256Token(
+      payload: Record<string, any>,
+      expiresIn: string = '5m'
+    ): Promise<string> {
+      const jwt = new SignJWT(payload)
+        .setProtectedHeader({ alg: 'ES256', kid: 'botcha-test-key-1' })
+        .setIssuedAt()
+        .setExpirationTime(expiresIn);
+
+      if (payload.sub) {
+        jwt.setSubject(payload.sub);
+      }
+
+      return await jwt.sign(es256PrivateKey);
+    }
+
+    function enableMockJwks() {
+      mockJwksSet = jwksPayload;
+      return () => {
+        mockJwksSet = null;
+      };
+    }
+
+    it('should verify valid ES256 token via JWKS-only mode with iss=botcha.ai', async () => {
+      const restore = enableMockJwks();
+      try {
+        const token = await createES256Token({
+          sub: 'challenge-es256',
+          iss: 'botcha.ai',
+          type: 'botcha-verified',
+          jti: 'jti-es256-1',
+          solveTime: 120,
+        });
+
+        const result = await verifyBotchaToken(token, {
+          jwksUrl: 'https://jwks-only-test.botcha.ai/.well-known/jwks',
+        });
+
+        expect(result.valid).toBe(true);
+        expect(result.payload?.sub).toBe('challenge-es256');
+      } finally {
+        restore();
+      }
+    });
+
+    it('should enforce iss=botcha.ai in dual-mode (jwksUrl + secret)', async () => {
+      const restore = enableMockJwks();
+      try {
+        const wrongIssToken = await createES256Token({
+          sub: 'challenge-dual-bad-iss',
+          iss: 'evil.example',
+          type: 'botcha-verified',
+          jti: 'jti-dual-1',
+          solveTime: 100,
+        });
+
+        const missingIssToken = await createES256Token({
+          sub: 'challenge-dual-no-iss',
+          type: 'botcha-verified',
+          jti: 'jti-dual-2',
+          solveTime: 100,
+        });
+
+        const res1 = await verifyBotchaToken(wrongIssToken, {
+          jwksUrl: 'https://dual-mode-test.botcha.ai/.well-known/jwks',
+          secret: TEST_SECRET,
+        });
+        expect(res1.valid).toBe(false);
+        expect(res1.error).toContain('Invalid issuer claim');
+
+        const res2 = await verifyBotchaToken(missingIssToken, {
+          jwksUrl: 'https://dual-mode-test.botcha.ai/.well-known/jwks',
+          secret: TEST_SECRET,
+        });
+        expect(res2.valid).toBe(false);
+        expect(res2.error).toContain('Invalid issuer claim');
+
+        const validIssToken = await createES256Token({
+          sub: 'challenge-dual-good-iss',
+          iss: 'botcha.ai',
+          type: 'botcha-verified',
+          jti: 'jti-dual-3',
+          solveTime: 100,
+        });
+        const res3 = await verifyBotchaToken(validIssToken, {
+          jwksUrl: 'https://dual-mode-test.botcha.ai/.well-known/jwks',
+          secret: TEST_SECRET,
+        });
+        expect(res3.valid).toBe(true);
+      } finally {
+        restore();
+      }
+    });
+
+    it('should reject HS256 tokens in JWKS-only mode', async () => {
+      const restore = enableMockJwks();
+      try {
+        const hsToken = await createTestToken({
+          sub: 'challenge-hs256',
+          iss: 'botcha.ai',
+          type: 'botcha-verified',
+          jti: 'jti-hs-1',
+          solveTime: 100,
+        });
+
+        const result = await verifyBotchaToken(hsToken, {
+          jwksUrl: 'https://hs256-reject-test.botcha.ai/.well-known/jwks',
+        });
+
+        expect(result.valid).toBe(false);
+      } finally {
+        restore();
+      }
+    });
+
+    it('should reject non-HTTPS jwksUrl for non-localhost hosts', async () => {
+      const token = await createTestToken({
+        sub: 'challenge-123',
+        type: 'botcha-verified',
+        jti: 'jti-http',
+        solveTime: 100,
+      });
+
+      const result = await verifyBotchaToken(token, {
+        jwksUrl: 'http://botcha.ai/.well-known/jwks',
+      });
+
+      expect(result.valid).toBe(false);
+      expect(result.error).toContain('https://');
+    });
+
+    it('should fail closed when requireIp is true and client IP is missing or empty', async () => {
+      const token = await createTestToken({
+        sub: 'challenge-123',
+        type: 'botcha-verified',
+        jti: 'jti-ip-1',
+        solveTime: 1500,
+        client_ip: TEST_CLIENT_IP,
+      });
+
+      const missingIp = await verifyBotchaToken(token, {
+        secret: TEST_SECRET,
+        requireIp: true,
+      });
+      expect(missingIp.valid).toBe(false);
+      expect(missingIp.error).toBe('Client IP required for IP binding verification');
+
+      const emptyIp = await verifyBotchaToken(
+        token,
+        {
+          secret: TEST_SECRET,
+          requireIp: true,
+        },
+        ''
+      );
+      expect(emptyIp.valid).toBe(false);
+      expect(emptyIp.error).toBe('Client IP required for IP binding verification');
+
+      const whitespaceIp = await verifyBotchaToken(
+        token,
+        {
+          secret: TEST_SECRET,
+          requireIp: true,
+        },
+        '   '
+      );
+      expect(whitespaceIp.valid).toBe(false);
+      expect(whitespaceIp.error).toBe('Client IP required for IP binding verification');
+    });
+
+    it('should support RFC 7519 array aud claims', async () => {
+      const token = await createTestToken({
+        sub: 'challenge-123',
+        type: 'botcha-verified',
+        jti: 'jti-aud-array',
+        solveTime: 1500,
+        aud: ['https://other.example.com', TEST_AUDIENCE],
+      });
+
+      const validResult = await verifyBotchaToken(token, {
+        secret: TEST_SECRET,
+        audience: TEST_AUDIENCE,
+      });
+      expect(validResult.valid).toBe(true);
+
+      const mismatchResult = await verifyBotchaToken(token, {
+        secret: TEST_SECRET,
+        audience: 'https://unlisted.example.com',
+      });
+      expect(mismatchResult.valid).toBe(false);
+      expect(mismatchResult.error).toContain('Invalid audience claim');
     });
   });
 });

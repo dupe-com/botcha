@@ -19,6 +19,7 @@ import { DASHBOARD_CSS } from './styles';
 type Bindings = {
   APPS: import('../challenges').KVNamespace;
   AGENTS: import('../challenges').KVNamespace;
+  SESSIONS: import('../challenges').KVNamespace;
   JWT_SECRET: string;
   BOTCHA_VERSION: string;
 };
@@ -51,7 +52,7 @@ async function fetchAccountData(c: Context<{ Bindings: Bindings; Variables: Vari
   const reputations = await Promise.allSettled(
     agents.map((agent: any) =>
       import('../tap-reputation').then(m =>
-        m.getReputationScore(env.AGENTS, env.AGENTS, agent.agent_id, appId)
+        m.getReputationScore(env.SESSIONS, env.AGENTS, agent.agent_id, appId)
       )
     )
   );
@@ -103,8 +104,26 @@ export async function handleAccountJson(c: Context<{ Bindings: Bindings; Variabl
 
 // ============ HTML PAGE (humans) ============
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeJsString(value: unknown): string {
+  return JSON.stringify(String(value ?? ''))
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 function reputationBar(score: number | undefined): string {
-  const s = score ?? 500;
+  const s = Math.max(0, Math.min(1000, Number(score ?? 500) || 0));
   // score 0-1000, bar 0-100%
   const pct = Math.round(s / 10);
   const color = s >= 700 ? '#22c55e' : s >= 400 ? '#f59e0b' : '#ef4444';
@@ -122,59 +141,71 @@ function tierBadge(tier: string): string {
     restricted: '#ef4444',
   };
   const c = colors[tier] ?? '#9ca3af';
-  return `<span style="background:${c}22;color:${c};border:1px solid ${c}66;border-radius:3px;padding:1px 6px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;">${tier}</span>`;
+  return `<span style="background:${c}22;color:${c};border:1px solid ${c}66;border-radius:3px;padding:1px 6px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;">${escapeHtml(tier)}</span>`;
 }
 
 export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variables: Variables }>) {
   const { appId, app, agents, baseUrl } = await fetchAccountData(c);
   const version = (c.env as any).BOTCHA_VERSION ?? '0.15.0';
 
+  const safeAppId = escapeHtml(appId);
+  const safeBaseUrl = escapeHtml(baseUrl);
+  const safeEmail = escapeHtml(app?.email ?? '—');
+  const safeVersion = escapeHtml(version);
+
   const agentRows = agents.length === 0
     ? `<tr><td colspan="6" style="text-align:center;color:#9ca3af;padding:32px 24px;">No agents yet. Click <strong style="color:#6b7280;">+ Add Agent</strong> above to get a prompt you can paste into your AI agent.</td></tr>`
-    : agents.map(a => `
-        <tr id="row-${a.agent_id}">
-          <td style="font-family:monospace;font-size:12px;color:#6b7280;">${a.agent_id}</td>
-          <td>${a.name ?? '—'}</td>
-          <td>${a.operator ?? '—'}</td>
+    : agents.map(a => {
+        const safeAgentId = escapeHtml(a.agent_id);
+        const safeName = a.name ? escapeHtml(a.name) : '—';
+        const safeOperator = a.operator ? escapeHtml(a.operator) : '—';
+        const rawProvider = (a as any).provider ? String((a as any).provider) : '';
+        const safeProvider = escapeHtml(rawProvider);
+        const safeProviderUpper = escapeHtml(rawProvider.toUpperCase());
+        return `
+        <tr id="row-${safeAgentId}" data-agent-row="${safeAgentId}">
+          <td style="font-family:monospace;font-size:12px;color:#6b7280;">${safeAgentId}</td>
+          <td>${safeName}</td>
+          <td>${safeOperator}</td>
           <td>
             ${a.reputation
-              ? `${reputationBar(a.reputation.score)}<span style="font-size:11px;color:#6b7280;">${a.reputation.score} &middot; ${tierBadge(a.reputation.tier)} &middot; ${a.reputation.event_count} events</span>`
+              ? `${reputationBar(a.reputation.score)}<span style="font-size:11px;color:#6b7280;">${escapeHtml(a.reputation.score)} &middot; ${tierBadge(a.reputation.tier)} &middot; ${escapeHtml(a.reputation.event_count)} events</span>`
               : '<span style="color:#9ca3af;font-size:12px;">no data</span>'}
           </td>
           <td style="text-align:center;">
-            <button class="btn-action" onclick="toggleReidentify('${a.agent_id}')" style="color:${(a as any).oauth_authorized ? '#22c55e' : a.tap_enabled ? '#22c55e' : '#d1d5db'};" title="Click for re-identification instructions">
-              ${(a as any).oauth_authorized ? '✓ OAuth' : a.tap_enabled ? '✓ TAP' + ((a as any).provider ? ' · ' + (a as any).provider : '') : '— no auth'}
+            <button class="btn-action" data-action="toggle-reidentify" data-agent-id="${safeAgentId}" style="color:${(a as any).oauth_authorized ? '#22c55e' : a.tap_enabled ? '#22c55e' : '#d1d5db'};" title="Click for re-identification instructions">
+              ${(a as any).oauth_authorized ? '✓ OAuth' : a.tap_enabled ? '✓ TAP' + (rawProvider ? ' · ' + safeProvider : '') : '— no auth'}
             </button>
           </td>
           <td style="text-align:right;white-space:nowrap;">
             ${a.tap_enabled
-              ? `<button class="btn-action warn" onclick="toggleRotateKey('${a.agent_id}')" title="Lost your private key? Rotate to a new keypair using your app_secret">↺ rotate</button>`
+              ? `<button class="btn-action warn" data-action="toggle-rotate-key" data-agent-id="${safeAgentId}" title="Lost your private key? Rotate to a new keypair using your app_secret">↺ rotate</button>`
               : ''}
-            <button class="btn-action danger" onclick="deleteAgent('${a.agent_id}')" title="Delete agent">✕</button>
+            <button class="btn-action danger" data-action="delete-agent" data-agent-id="${safeAgentId}" title="Delete agent">✕</button>
           </td>
         </tr>
         ${a.tap_enabled ? `
-        <tr id="reidentify-${a.agent_id}" style="display:none;">
+        <tr id="reidentify-${safeAgentId}" style="display:none;">
           <td colspan="6" style="padding:0 12px 16px 12px;background:#f9fafb;border-bottom:1px solid var(--border);">
             <div style="font-size:12px;color:#374151;line-height:1.7;padding-top:12px;">
               <strong style="font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#6b7280;">How to re-identify in a new session</strong>
               ${(a as any).oauth_authorized ? `
               <p style="margin:8px 0 4px;">This agent is OAuth-authorized. At the start of a new conversation, tell your agent:</p>
               <div style="background:#fff;border:1px solid var(--border);border-radius:2px;padding:10px 12px;font-family:monospace;font-size:12px;color:#374151;margin-bottom:8px;">
-                You are agent <strong>${a.agent_id}</strong> on my BOTCHA account (${baseUrl}). Your refresh token is <strong>&lt;paste brt_... token&gt;</strong>. Re-identify yourself before doing anything else.
+                You are agent <strong>${safeAgentId}</strong> on my BOTCHA account (${safeBaseUrl}). Your refresh token is <strong>&lt;paste brt_... token&gt;</strong>. Re-identify yourself before doing anything else.
               </div>
               <p style="margin:4px 0 0;color:#6b7280;font-size:12px;">The agent calls <code style="font-size:11px;">POST /v1/agents/auth/refresh</code> — no challenge, no signing, instant.</p>
-              <button onclick="revokeOAuth('${a.agent_id}')" class="btn-action danger" style="margin-top:8px;">Revoke OAuth</button>
-              ` : (a as any).provider ? `
-              <p style="margin:8px 0 4px;">This agent is bound to your <strong>${(a as any).provider}</strong> API key. At the start of a new conversation, just tell your agent:</p>
+              <button data-action="revoke-oauth" data-agent-id="${safeAgentId}" class="btn-action danger" style="margin-top:8px;">Revoke OAuth</button>
+              ` : rawProvider ? `
+              <p style="margin:8px 0 4px;">This agent is bound to your <strong>${safeProvider}</strong> API key. At the start of a new conversation, just tell your agent:</p>
               <div style="background:#fff;border:1px solid var(--border);border-radius:2px;padding:10px 12px;font-family:monospace;font-size:12px;color:#374151;margin-bottom:8px;">
-                You are agent <strong>${a.agent_id}</strong> on my BOTCHA account (${baseUrl}). App ID is ${appId}. Re-identify yourself before doing anything else.
+                You are agent <strong>${safeAgentId}</strong> on my BOTCHA account (${safeBaseUrl}). App ID is ${safeAppId}. Re-identify yourself before doing anything else.
               </div>
-              <p style="margin:4px 0 0;color:#6b7280;font-size:12px;">The agent uses its <code style="font-size:11px;">${(a as any).provider.toUpperCase()}_API_KEY</code> environment variable — no extra secret needed. It calls <code style="font-size:11px;">POST /v1/agents/auth/provider</code> automatically.</p>
-              ` : (a as any).oauth_authorized ? '' : `
+              <p style="margin:4px 0 0;color:#6b7280;font-size:12px;">The agent uses its <code style="font-size:11px;">${safeProviderUpper}_API_KEY</code> environment variable — no extra secret needed. It calls <code style="font-size:11px;">POST /v1/agents/auth/provider</code> automatically.</p>
+              ` : `
               <p style="margin:8px 0 4px;">At the start of a new conversation, tell your agent:</p>
               <div style="background:#fff;border:1px solid var(--border);border-radius:2px;padding:10px 12px;font-family:monospace;font-size:12px;color:#374151;margin-bottom:8px;">
-                You are agent <strong>${a.agent_id}</strong> on my BOTCHA account (${baseUrl}). Your TAP private key is <strong>&lt;paste tapk_... key&gt;</strong>. Re-identify yourself before doing anything else.
+                You are agent <strong>${safeAgentId}</strong> on my BOTCHA account (${safeBaseUrl}). Your TAP private key is <strong>&lt;paste tapk_... key&gt;</strong>. Re-identify yourself before doing anything else.
               </div>
               <p style="margin:4px 0 4px;font-size:11px;color:#d97706;"><strong>Tip:</strong> Bind your provider API key to skip the tapk_ secret entirely — use the ↺ rotate button to register a provider binding.</p>
               `}
@@ -182,19 +213,20 @@ export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variabl
             </div>
           </td>
         </tr>
-        <tr id="rotatekey-${a.agent_id}" style="display:none;">
+        <tr id="rotatekey-${safeAgentId}" style="display:none;">
           <td colspan="6" style="padding:0 12px 16px 12px;background:#fffbeb;border-bottom:1px solid #fde68a;">
             <div style="font-size:12px;color:#374151;line-height:1.7;padding-top:12px;">
               <strong style="font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#92400e;">Lost your private key? Rotate to a new keypair</strong>
               <p style="margin:8px 0 4px;color:#6b7280;">Your <code style="font-size:11px;">app_secret</code> is the recovery anchor. As long as you have it, you can issue a new keypair to this agent without losing its <code style="font-size:11px;">agent_id</code> or reputation. Tell your agent:</p>
               <div style="background:#fff;border:1px solid #fde68a;border-radius:2px;padding:10px 12px;font-family:monospace;font-size:12px;color:#374151;margin-bottom:8px;">
-                My BOTCHA agent ${a.agent_id} lost its private key. Rotate its keypair using app_secret &lt;paste app_secret&gt; for app ${appId} at ${baseUrl}. Generate a new Ed25519 keypair, call POST ${baseUrl}/v1/agents/${a.agent_id}/tap/rotate-key?app_id=${appId} with header x-app-secret: &lt;app_secret&gt; and body {"public_key":"&lt;raw 32-byte base64&gt;","signature_algorithm":"ed25519"}, then give me the new private key to save.
+                My BOTCHA agent ${safeAgentId} lost its private key. Rotate its keypair using app_secret &lt;paste app_secret&gt; for app ${safeAppId} at ${safeBaseUrl}. Generate a new Ed25519 keypair, call POST ${safeBaseUrl}/v1/agents/${safeAgentId}/tap/rotate-key?app_id=${safeAppId} with header x-app-secret: &lt;app_secret&gt; and body {"public_key":"&lt;raw 32-byte base64&gt;","signature_algorithm":"ed25519"}, then give me the new private key to save.
               </div>
               <p style="margin:4px 0 0;color:#9ca3af;font-size:11px;">The agent generates a new keypair locally, registers the new public key, and returns the new private key for you to store. The old key is invalidated immediately.</p>
             </div>
           </td>
         </tr>` : ''}
-      `).join('');
+      `;
+      }).join('');
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -227,7 +259,7 @@ export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variabl
   <nav class="dashboard-nav">
     <div class="nav-container">
       <a href="/dashboard" class="nav-logo">BOTCHA</a>
-      <span class="nav-app-id">${appId}</span>
+      <span class="nav-app-id">${safeAppId}</span>
       <a href="/account" class="nav-link" style="font-weight:600;">Account</a>
       <a href="/dashboard" class="nav-link">Analytics</a>
       <a href="/dashboard/logout" class="nav-link">Logout</a>
@@ -245,11 +277,11 @@ export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variabl
           <div class="card-body"><div class="card-inner">
             <div class="kv-row">
               <span class="kv-label">app_id</span>
-              <span class="kv-value">${appId}</span>
+              <span class="kv-value">${safeAppId}</span>
             </div>
             <div class="kv-row">
               <span class="kv-label">email</span>
-              <span class="kv-value">${app?.email ?? '—'}
+              <span class="kv-value">${safeEmail}
                 ${app?.email_verified
                   ? '<span class="verified-badge"> ✓ verified</span>'
                   : '<span class="unverified-badge"> ⚠ unverified</span>'}
@@ -257,11 +289,11 @@ export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variabl
             </div>
             <div class="kv-row">
               <span class="kv-label">created</span>
-              <span class="kv-value">${app?.created_at ? new Date(app.created_at).toLocaleDateString('en-US', {year:'numeric',month:'short',day:'numeric'}) : '—'}</span>
+              <span class="kv-value">${app?.created_at ? escapeHtml(new Date(app.created_at).toLocaleDateString('en-US', {year:'numeric',month:'short',day:'numeric'})) : '—'}</span>
             </div>
             <div class="kv-row">
               <span class="kv-label">rate limit</span>
-              <span class="kv-value">${app?.rate_limit ?? '—'} req/min</span>
+              <span class="kv-value">${escapeHtml(app?.rate_limit ?? '—')} req/min</span>
             </div>
             <div class="kv-row" style="align-items:flex-start;flex-direction:column;gap:6px;padding-top:12px;border-top:1px solid #f3f4f6;margin-top:4px;">
               <span class="kv-label">app_secret</span>
@@ -270,7 +302,7 @@ export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variabl
                 It's the master credential for your account — store it in a password manager.<br>
                 <strong style="color:#374151;">Lost it?</strong>
                 ${app?.email_verified
-                  ? `Send a recovery code to <strong>${app?.email}</strong>:`
+                  ? `Send a recovery code to <strong>${safeEmail}</strong>:`
                   : 'Verify your email first, then you can recover via email.'}
               </span>
               ${app?.email_verified ? `
@@ -342,7 +374,7 @@ export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variabl
           <div style="padding:16px 20px;">
 
             <!-- Hidden full prompt (copied to clipboard) -->
-            <span id="agent-prompt" style="display:none;">Register as a BOTCHA agent. Base URL: ${baseUrl}. App ID: ${appId}. Do all steps automatically: 1) GET ${baseUrl}/v1/token?app_id=${appId} — solve the SHA256 speed challenge in-process, then POST ${baseUrl}/v1/token/verify with {"id":"<challenge_id>","answers":["<hash1>",...],"app_id":"${appId}"}. Save access_token as your Bearer token. 2) POST ${baseUrl}/v1/agents/register — Authorization: Bearer <access_token>, body {"name":"<your model name>","operator":"<human name or org>"}. Save agent_id. 3) Generate an Ed25519 keypair. Export public key as raw 32 bytes base64 (strip 12-byte SPKI header). 4) POST ${baseUrl}/v1/agents/register/tap?app_id=${appId} — Authorization: Bearer <access_token>, body {"agent_id":"<from step 2>","name":"<your model name>","public_key":"<raw 32-byte base64>","signature_algorithm":"ed25519","capabilities":[{"action":"browse"},{"action":"search"}]}. 5) Tell the human: agent_id, public key fingerprint, and TAP private key — prefix it with tapk_ so it looks like tapk_ABC123...== — they must save this, it is the only way to re-identify you. BOTCHA never stores it. IMPORTANT: the TAP private key (tapk_...) is NOT the same as the app_secret (sk_...). Label them clearly.</span>
+            <span id="agent-prompt" style="display:none;">Register as a BOTCHA agent. Base URL: ${safeBaseUrl}. App ID: ${safeAppId}. Do all steps automatically: 1) GET ${safeBaseUrl}/v1/token?app_id=${safeAppId} — solve the SHA256 speed challenge in-process, then POST ${safeBaseUrl}/v1/token/verify with {"id":"&lt;challenge_id&gt;","answers":["&lt;hash1&gt;",...],"app_id":"${safeAppId}"}. Save access_token as your Bearer token. 2) POST ${safeBaseUrl}/v1/agents/register — Authorization: Bearer &lt;access_token&gt;, body {"name":"&lt;your model name&gt;","operator":"&lt;human name or org&gt;"}. Save agent_id. 3) Generate an Ed25519 keypair. Export public key as raw 32 bytes base64 (strip 12-byte SPKI header). 4) POST ${safeBaseUrl}/v1/agents/register/tap?app_id=${safeAppId} — Authorization: Bearer &lt;access_token&gt;, body {"agent_id":"&lt;from step 2&gt;","name":"&lt;your model name&gt;","public_key":"&lt;raw 32-byte base64&gt;","signature_algorithm":"ed25519","capabilities":[{"action":"browse"},{"action":"search"}]}. 5) Tell the human: agent_id, public key fingerprint, and TAP private key — prefix it with tapk_ so it looks like tapk_ABC123...== — they must save this, it is the only way to re-identify you. BOTCHA never stores it. IMPORTANT: the TAP private key (tapk_...) is NOT the same as the app_secret (sk_...). Label them clearly.</span>
 
             <!-- Human-readable breakdown -->
             <div style="font-size:12px;color:#6b7280;margin-bottom:12px;">
@@ -351,7 +383,7 @@ export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variabl
 
             <div style="background:var(--bg-raised);border:1px solid var(--border);border-radius:2px;padding:14px 16px;">
               <ol style="margin:0;padding:0 0 0 18px;font-size:12px;color:#374151;line-height:1.8;font-family:var(--font);">
-                <li><strong>Solve speed challenge</strong> — <code style="font-size:11px;">GET /v1/token?app_id=${appId}</code>, compute SHA256 answers in-process, verify with <code style="font-size:11px;">POST /v1/token/verify</code> → <code style="font-size:11px;">access_token</code></li>
+                <li><strong>Solve speed challenge</strong> — <code style="font-size:11px;">GET /v1/token?app_id=${safeAppId}</code>, compute SHA256 answers in-process, verify with <code style="font-size:11px;">POST /v1/token/verify</code> → <code style="font-size:11px;">access_token</code></li>
                 <li><strong>Register identity</strong> — <code style="font-size:11px;">POST /v1/agents/register</code> with Bearer token → <code style="font-size:11px;">agent_id</code></li>
                 <li><strong>Generate Ed25519 keypair</strong> — raw 32-byte public key as base64</li>
                 <li><strong>Register keypair</strong> — <code style="font-size:11px;">POST /v1/agents/register/tap</code> with <code style="font-size:11px;">agent_id</code> + public key</li>
@@ -388,6 +420,8 @@ export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variabl
       </div>
 
       <script>
+        var APP_ID = ${safeJsString(appId)};
+        var APP_EMAIL = ${safeJsString(app?.email ?? '')};
         var _newSecret = '';
         function copySecret() {
           navigator.clipboard.writeText(_newSecret).then(function() {
@@ -403,7 +437,7 @@ export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variabl
             await fetch('/v1/auth/recover', {
               method: 'POST',
               headers: {'Content-Type':'application/json'},
-              body: JSON.stringify({email: '${app?.email ?? ''}'})
+              body: JSON.stringify({email: APP_EMAIL})
             });
             status.textContent = 'Code sent — check your email.';
             document.getElementById('recover-form').style.display = 'block';
@@ -420,28 +454,45 @@ export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variabl
           try {
             const loginRes = await fetch('/dashboard/code', {
               method: 'POST',
-              headers: {'Content-Type':'application/json'},
-              body: JSON.stringify({code})
+              headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Accept': 'application/json'
+              },
+              body: new URLSearchParams({ code: code }).toString()
             });
-            if (!loginRes.ok) {
-              const d = await loginRes.json();
-              result.textContent = 'Invalid code: ' + (d.message || d.error || loginRes.status);
+            const loginData = await loginRes.json().catch(function() { return {}; });
+            if (!loginRes.ok || !loginData.success) {
+              result.textContent = 'Invalid code: ' + (loginData.message || loginData.error || loginRes.status);
               return;
             }
             result.textContent = 'Rotating secret…';
-            const rotateRes = await fetch('/v1/apps/${appId}/rotate-secret', {
+            const rotateRes = await fetch('/v1/apps/' + encodeURIComponent(APP_ID) + '/rotate-secret', {
               method: 'POST',
               headers: {'Content-Type':'application/json'},
-              body: JSON.stringify({app_id: '${appId}'})
+              body: JSON.stringify({app_id: APP_ID})
             });
-            const rotateData = await rotateRes.json();
+            const rotateData = await rotateRes.json().catch(function() { return {}; });
             if (rotateRes.ok && rotateData.app_secret) {
               _newSecret = rotateData.app_secret;
-              result.innerHTML =
-                '<strong style="color:#22c55e;">New app_secret issued.</strong> Save this now — it will not be shown again:<br>' +
-                '<code id="new-secret-val" style="display:block;margin-top:8px;padding:8px 10px;background:#f9fafb;border:1px solid #e5e7eb;border-radius:3px;font-size:12px;word-break:break-all;color:#111827;"></code>' +
-                '<button id="copy-secret-btn" onclick="copySecret()" class="btn-action" style="margin-top:6px;border:1px solid var(--border);">Copy</button>';
-              document.getElementById('new-secret-val').textContent = rotateData.app_secret;
+              result.textContent = '';
+              var heading = document.createElement('strong');
+              heading.style.color = '#22c55e';
+              heading.textContent = 'New app_secret issued.';
+              result.appendChild(heading);
+              result.appendChild(document.createTextNode(' Save this now — it will not be shown again:'));
+              result.appendChild(document.createElement('br'));
+              var codeEl = document.createElement('code');
+              codeEl.id = 'new-secret-val';
+              codeEl.style.cssText = 'display:block;margin-top:8px;padding:8px 10px;background:#f9fafb;border:1px solid #e5e7eb;border-radius:3px;font-size:12px;word-break:break-all;color:#111827;';
+              codeEl.textContent = rotateData.app_secret;
+              result.appendChild(codeEl);
+              var copyBtn = document.createElement('button');
+              copyBtn.id = 'copy-secret-btn';
+              copyBtn.className = 'btn-action';
+              copyBtn.style.cssText = 'margin-top:6px;border:1px solid var(--border);';
+              copyBtn.textContent = 'Copy';
+              copyBtn.addEventListener('click', copySecret);
+              result.appendChild(copyBtn);
             } else {
               result.textContent = 'Rotation failed: ' + (rotateData.message || rotateData.error || rotateRes.status);
             }
@@ -461,10 +512,10 @@ export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variabl
           if (!confirm('Revoke OAuth for ' + agentId + '? The agent will need to re-authorize.')) return;
           const res = await fetch('/v1/oauth/revoke', {
             method: 'POST', headers: {'Content-Type':'application/json'},
-            body: JSON.stringify({agent_id: agentId, app_id: '${appId}'})
+            body: JSON.stringify({agent_id: agentId, app_id: APP_ID})
           });
           if (res.ok) { location.reload(); }
-          else { const d = await res.json(); alert('Failed: ' + (d.error || res.status)); }
+          else { const d = await res.json().catch(function() { return {}; }); alert('Failed: ' + (d.error || res.status)); }
         }
         function toggleRotateKey(agentId) {
           var row = document.getElementById('rotatekey-' + agentId);
@@ -480,20 +531,35 @@ export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variabl
         }
         async function deleteAgent(agentId) {
           if (!confirm('Delete agent ' + agentId + '? This cannot be undone.')) return;
-          const res = await fetch('/v1/agents/' + agentId, { method: 'DELETE' });
+          const res = await fetch('/v1/agents/' + encodeURIComponent(agentId), { method: 'DELETE' });
           if (res.ok) {
             var row = document.getElementById('row-' + agentId);
             if (row) row.remove();
+            var reidRow = document.getElementById('reidentify-' + agentId);
+            if (reidRow) reidRow.remove();
+            var rotRow = document.getElementById('rotatekey-' + agentId);
+            if (rotRow) rotRow.remove();
             var badge = document.querySelector('.section-badge');
             if (badge) {
-              var n = document.querySelectorAll('[id^="row-"]').length;
+              var n = document.querySelectorAll('[data-agent-row]').length;
               badge.textContent = n + ' registered';
             }
           } else {
-            var data = await res.json();
+            var data = await res.json().catch(function() { return {}; });
             alert('Failed to delete: ' + (data.error || res.status));
           }
         }
+        document.addEventListener('click', function(e) {
+          var btn = e.target && e.target.closest ? e.target.closest('[data-action]') : null;
+          if (!btn) return;
+          var action = btn.getAttribute('data-action');
+          var agentId = btn.getAttribute('data-agent-id');
+          if (!agentId) return;
+          if (action === 'toggle-reidentify') toggleReidentify(agentId);
+          else if (action === 'toggle-rotate-key') toggleRotateKey(agentId);
+          else if (action === 'delete-agent') deleteAgent(agentId);
+          else if (action === 'revoke-oauth') revokeOAuth(agentId);
+        });
       </script>
     </div>
   </main>
@@ -501,7 +567,7 @@ export async function handleAccountPage(c: Context<{ Bindings: Bindings; Variabl
     <div class="global-footer-inner">
       <a href="/account" class="global-footer-dashboard">Account</a>
       <div class="global-footer-links">
-        <span>v${version}</span>
+        <span>v${safeVersion}</span>
         <span class="global-footer-sep">&middot;</span>
         <a href="https://botcha.ai">botcha.ai</a>
         <span class="global-footer-sep">&middot;</span>

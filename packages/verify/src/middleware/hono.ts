@@ -53,7 +53,11 @@ type BotchaVariables = {
  * ```
  */
 export function botchaVerify(options: BotchaVerifyOptions): MiddlewareHandler<{ Variables: BotchaVariables }> {
+  const trustProxy = options.trustProxy !== false;
+
   return async (c: Context<{ Variables: BotchaVariables }>, next) => {
+    let verified = false;
+
     try {
       // Extract Bearer token from Authorization header
       const authHeader = c.req.header('Authorization');
@@ -63,7 +67,7 @@ export function botchaVerify(options: BotchaVerifyOptions): MiddlewareHandler<{ 
         if (options.onError) {
           await options.onError('Missing Authorization header with Bearer token', {
             error: 'Missing Authorization header with Bearer token',
-            clientIp: getClientIp(c),
+            clientIp: getClientIp(c, trustProxy),
           });
           if (c.finalized) {
             return;
@@ -86,7 +90,7 @@ export function botchaVerify(options: BotchaVerifyOptions): MiddlewareHandler<{ 
       }
 
       // Get client IP for validation
-      const clientIp = options.requireIp ? getClientIp(c) : undefined;
+      const clientIp = options.requireIp ? getClientIp(c, trustProxy) : undefined;
 
       // Verify token
       const result = await verifyBotchaToken(token, options, clientIp);
@@ -120,15 +124,14 @@ export function botchaVerify(options: BotchaVerifyOptions): MiddlewareHandler<{ 
 
       // Attach payload to context
       c.set('botcha', result.payload!);
-
-      await next();
+      verified = true;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Internal server error';
       
       if (options.onError) {
         await options.onError(errorMessage, {
           error: errorMessage,
-          clientIp: getClientIp(c),
+          clientIp: getClientIp(c, trustProxy),
         });
         if (c.finalized) {
           return;
@@ -150,31 +153,37 @@ export function botchaVerify(options: BotchaVerifyOptions): MiddlewareHandler<{ 
         500
       );
     }
+
+    // Call await next() outside try/catch so downstream handler errors propagate normally
+    if (verified) {
+      await next();
+    }
   };
 }
 
 /**
- * Extract client IP from Hono context
- * Handles X-Forwarded-For, X-Real-IP, CF-Connecting-IP headers
+ * Extract client IP from Hono context.
+ * Handles CF-Connecting-IP, X-Forwarded-For, X-Real-IP headers when trustProxy is enabled.
  */
-function getClientIp(c: Context): string {
-  // Check Cloudflare header
-  const cfIp = c.req.header('CF-Connecting-IP');
-  if (cfIp) return cfIp;
+function getClientIp(c: Context, trustProxy: boolean = true): string | undefined {
+  if (trustProxy) {
+    // Check Cloudflare header
+    const cfIp = c.req.header('CF-Connecting-IP')?.trim();
+    if (cfIp) return cfIp;
 
-  // Check X-Forwarded-For header (proxy/load balancer)
-  const forwarded = c.req.header('X-Forwarded-For');
-  if (forwarded) {
-    const ips = forwarded.split(',');
-    return ips[0].trim();
+    // Check X-Forwarded-For header (proxy/load balancer); skip empty segments
+    const forwarded = c.req.header('X-Forwarded-For');
+    if (forwarded) {
+      const firstIp = forwarded.split(',').map((ip) => ip.trim()).find(Boolean);
+      if (firstIp) return firstIp;
+    }
+
+    // Check X-Real-IP header
+    const realIp = c.req.header('X-Real-IP')?.trim();
+    if (realIp) return realIp;
   }
 
-  // Check X-Real-IP header
-  const realIp = c.req.header('X-Real-IP');
-  if (realIp) return realIp;
-
-  // Fall back to unknown
-  return 'unknown';
+  return undefined;
 }
 
 export type { BotchaVariables };

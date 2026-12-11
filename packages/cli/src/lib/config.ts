@@ -2,7 +2,7 @@
  * Persistent config for BOTCHA CLI
  * Stores settings in ~/.botcha/config.json
  */
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -34,8 +34,13 @@ export function loadConfig(): BotchaConfig {
 }
 
 export function saveConfig(config: BotchaConfig): void {
-  mkdirSync(CONFIG_DIR, { recursive: true });
-  writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2) + '\n', 'utf-8');
+  mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  chmodSync(CONFIG_DIR, 0o700);
+  writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2) + '\n', {
+    encoding: 'utf-8',
+    mode: 0o600,
+  });
+  chmodSync(CONFIG_FILE, 0o600);
 }
 
 export function configPath(): string {

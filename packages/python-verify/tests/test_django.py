@@ -164,3 +164,21 @@ def test_django_with_audience(request_factory, get_response, valid_token_with_au
         assert response.status_code == 200
         assert hasattr(request, "botcha")
         assert request.botcha.aud == "https://api.example.com"
+
+
+def test_django_excluded_path_segment_boundary(middleware, request_factory):
+    """Excluded '/api/health' must NOT bypass '/api/health-admin' or '/api/healthz' or traversal."""
+    # Exact match and sub-paths of /api/health are excluded
+    assert middleware._should_verify_path("/api/health") is False
+    assert middleware._should_verify_path("/api/health/") is False
+    assert middleware._should_verify_path("/api/health/live") is False
+
+    # Sibling paths sharing a string prefix MUST still be verified
+    assert middleware._should_verify_path("/api/health-admin") is True
+    assert middleware._should_verify_path("/api/healthz") is True
+    assert middleware._should_verify_path("/api/health/../secret") is True
+
+    # End-to-end middleware call without token returns 401 on /api/health-admin
+    request = request_factory.get("/api/health-admin")
+    response = middleware(request)
+    assert response.status_code == 401

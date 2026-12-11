@@ -12,7 +12,7 @@ export interface BotchaTokenPayload {
   jti: string; // JWT ID for revocation
   type: 'botcha-verified';
   solveTime: number; // how fast they solved it (ms)
-  aud?: string; // optional audience claim
+  aud?: string | string[]; // optional audience claim
   client_ip?: string; // optional client IP binding
 }
 
@@ -46,13 +46,20 @@ export interface BotchaVerifyOptions {
   jwksCacheTtl?: number;
 
   /**
+   * Expected issuer claim.
+   * Defaults to 'botcha.ai' when verified via JWKS.
+   * In secret-only mode, only enforced when explicitly provided.
+   */
+  issuer?: string;
+
+  /**
    * Expected audience claim. If provided, tokens without matching aud will be rejected.
    */
   audience?: string;
 
   /**
    * If true, validates client_ip claim matches the request IP.
-   * Requires clientIp to also be provided.
+   * Fails closed if no client IP can be determined.
    */
   requireIp?: boolean;
 
@@ -61,6 +68,13 @@ export interface BotchaVerifyOptions {
    * Used when requireIp is true, or when provided it auto-enables IP checking.
    */
   clientIp?: string;
+
+  /**
+   * Whether middleware should trust proxy IP headers (X-Forwarded-For, X-Real-IP, CF-Connecting-IP).
+   * Set to `false` when the application is not behind a trusted reverse proxy to prevent IP spoofing.
+   * @default true
+   */
+  trustProxy?: boolean;
 
   /**
    * Custom error handler for verification failures

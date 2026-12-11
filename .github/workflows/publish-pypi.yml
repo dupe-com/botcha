@@ -5,10 +5,15 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
+      version:
+        description: 'Version to publish (defaults to root package.json version)'
+        required: false
+        default: ''
+        type: string
       dry_run:
         description: 'Dry run (no actual publish)'
         required: false
-        default: 'false'
+        default: false
         type: boolean
 
 jobs:
@@ -30,13 +35,60 @@ jobs:
       - name: Install build dependencies
         run: pip install build
 
-      - name: Sync version from release tag
-        if: github.event_name == 'release'
+      - name: Sync version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$EVENT_NAME" = "release" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [ -n "$INPUT_VERSION" ]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            VERSION=$(python3 -c "import json; print(json.load(open('../../package.json'))['version'])")
+          fi
+
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z0-9._+-]*)?$'; then
+            echo "::error::Invalid version string: $VERSION"
+            exit 1
+          fi
+
           echo "Setting Python package version to $VERSION"
-          sed -i "s/^version = .*/version = \"$VERSION\"/" pyproject.toml
+          VERSION="$VERSION" python3 - << 'EOF'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+
+          pyproject = Path("pyproject.toml")
+          pyproject_text = pyproject.read_text(encoding="utf-8")
+          new_pyproject, count_toml = re.subn(
+              r'^version = ".*"$',
+              f'version = "{version}"',
+              pyproject_text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if count_toml != 1:
+              raise SystemExit("Failed to update version in pyproject.toml")
+          pyproject.write_text(new_pyproject, encoding="utf-8")
+
+          init_py = Path("src/botcha/__init__.py")
+          init_text = init_py.read_text(encoding="utf-8")
+          new_init, count_init = re.subn(
+              r'^__version__ = ".*"$',
+              f'__version__ = "{version}"',
+              init_text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if count_init != 1:
+              raise SystemExit("Failed to update __version__ in src/botcha/__init__.py")
+          init_py.write_text(new_init, encoding="utf-8")
+          EOF
           grep '^version' pyproject.toml
+          grep '^__version__' src/botcha/__init__.py
 
       - name: Build package
         run: python -m build

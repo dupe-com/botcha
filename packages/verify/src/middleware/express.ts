@@ -56,7 +56,11 @@ declare global {
  * ```
  */
 export function botchaVerify(options: BotchaVerifyOptions) {
+  const trustProxy = options.trustProxy !== false;
+
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    let verified = false;
+
     try {
       // Extract Bearer token from Authorization header
       const authHeader = req.headers.authorization;
@@ -66,7 +70,7 @@ export function botchaVerify(options: BotchaVerifyOptions) {
         if (options.onError) {
           await options.onError('Missing Authorization header with Bearer token', {
             error: 'Missing Authorization header with Bearer token',
-            clientIp: getClientIp(req),
+            clientIp: getClientIp(req, trustProxy),
           });
           if (!res.headersSent && !res.writableEnded) {
             res.status(401).json({
@@ -84,7 +88,7 @@ export function botchaVerify(options: BotchaVerifyOptions) {
       }
 
       // Get client IP for validation
-      const clientIp = options.requireIp ? getClientIp(req) : undefined;
+      const clientIp = options.requireIp ? getClientIp(req, trustProxy) : undefined;
 
       // Verify token
       const result = await verifyBotchaToken(token, options, clientIp);
@@ -113,15 +117,14 @@ export function botchaVerify(options: BotchaVerifyOptions) {
 
       // Attach payload to request
       req.botcha = result.payload;
-
-      next();
+      verified = true;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Internal server error';
       
       if (options.onError) {
         await options.onError(errorMessage, {
           error: errorMessage,
-          clientIp: getClientIp(req),
+          clientIp: getClientIp(req, trustProxy),
         });
         if (!res.headersSent && !res.writableEnded) {
           res.status(500).json({
@@ -136,28 +139,43 @@ export function botchaVerify(options: BotchaVerifyOptions) {
         error: 'Internal Server Error',
         message: 'Failed to verify token',
       });
+      return;
+    }
+
+    // Call next() outside try/catch so downstream handler errors propagate normally
+    if (verified) {
+      next();
     }
   };
 }
 
 /**
- * Extract client IP from Express request
- * Handles X-Forwarded-For, X-Real-IP headers and req.ip
+ * Extract client IP from Express request.
+ * Handles X-Forwarded-For, X-Real-IP headers (when trustProxy is enabled) and req.ip.
  */
-function getClientIp(req: Request): string {
-  // Check X-Forwarded-For header (proxy/load balancer)
-  const forwarded = req.headers['x-forwarded-for'];
-  if (forwarded) {
-    const ips = typeof forwarded === 'string' ? forwarded.split(',') : forwarded;
-    return ips[0].trim();
+function getClientIp(req: Request, trustProxy: boolean = true): string | undefined {
+  if (trustProxy) {
+    // Check X-Forwarded-For header (proxy/load balancer); skip empty segments
+    const forwarded = req.headers['x-forwarded-for'];
+    if (forwarded) {
+      const raw = Array.isArray(forwarded) ? forwarded.join(',') : forwarded;
+      const firstIp = raw.split(',').map((ip) => ip.trim()).find(Boolean);
+      if (firstIp) {
+        return firstIp;
+      }
+    }
+
+    // Check X-Real-IP header
+    const realIp = req.headers['x-real-ip'];
+    if (realIp && typeof realIp === 'string') {
+      const trimmed = realIp.trim();
+      if (trimmed) {
+        return trimmed;
+      }
+    }
   }
 
-  // Check X-Real-IP header
-  const realIp = req.headers['x-real-ip'];
-  if (realIp && typeof realIp === 'string') {
-    return realIp.trim();
-  }
-
-  // Fall back to req.ip
-  return req.ip || 'unknown';
+  // Fall back to req.ip or socket remoteAddress
+  const directIp = (req.ip || req.socket?.remoteAddress || '').trim();
+  return directIp || undefined;
 }

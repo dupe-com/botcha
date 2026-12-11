@@ -29,6 +29,7 @@
     "dist/lib",
     "dist/cjs",
     "dist/src",
+    "dist/packages",
     "README.md",
     "LICENSE"
   ],

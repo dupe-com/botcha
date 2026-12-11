@@ -14,6 +14,7 @@
 import type { Context } from 'hono';
 import { extractBearerToken, verifyToken, getSigningPublicKeyJWK, type ES256SigningKeyJWK } from './auth.js';
 import { TAP_ALLOWED_TOKEN_TYPES } from './tap-auth-helpers.js';
+import { safeFetch, validateExternalUrl } from './safe-fetch.js';
 
 function getVerificationPublicKey(env: any) {
   const rawSigningKey = env?.JWT_SIGNING_KEY;
@@ -61,10 +62,29 @@ function getPublicKey(env: any) {
 }
 
 /**
- * Resolve BOTCHA wallet from env (allows override via BOTCHA_PAYMENT_WALLET).
+ * Resolve explicitly configured BOTCHA wallet from env.
+ * Rejects missing or placeholder unowned vanity address (BOTCHA_WALLET).
+ */
+function getConfiguredWallet(env: any): string | null {
+  const configured = typeof env?.BOTCHA_PAYMENT_WALLET === 'string'
+    ? env.BOTCHA_PAYMENT_WALLET.trim()
+    : '';
+  if (!configured) return null;
+  if (configured.toLowerCase() === BOTCHA_WALLET.toLowerCase()) return null;
+  if (!/^0x[0-9a-fA-F]{40}$/.test(configured)) return null;
+  return configured;
+}
+
+/**
+ * Resolve BOTCHA wallet from env (for info/descriptor display; falls back to
+ * placeholder only when unsettled demo mode is explicitly enabled).
  */
 function getWallet(env: any): string {
-  return env.BOTCHA_PAYMENT_WALLET || BOTCHA_WALLET;
+  return getConfiguredWallet(env) || env?.BOTCHA_PAYMENT_WALLET || BOTCHA_WALLET;
+}
+
+function isUnsettledDemoAllowed(env: any): boolean {
+  return env?.X402_ALLOW_UNSETTLED_DEMO === 'true';
 }
 
 /**
@@ -143,11 +163,21 @@ export async function verifyPaymentRoute(c: Context): Promise<Response> {
       }, 400);
     }
 
+    const configuredWallet = getConfiguredWallet(c.env);
+    const requiredRecipient = body.required_recipient || configuredWallet || (isUnsettledDemoAllowed(c.env) ? BOTCHA_WALLET : null);
+    if (!requiredRecipient) {
+      return c.json({
+        verified: false,
+        error: 'BOTCHA_PAYMENT_WALLET is not configured. Specify required_recipient or configure BOTCHA_PAYMENT_WALLET.',
+        errorCode: 'X402_WALLET_NOT_CONFIGURED',
+      }, 503);
+    }
+
     const result = await verifyX402Payment(
       proof,
       c.env.NONCES,
       {
-        requiredRecipient: body.required_recipient || getWallet(c.env),
+        requiredRecipient,
         requiredAmount: body.required_amount || VERIFICATION_PRICE_USDC_UNITS,
       }
     );
@@ -202,18 +232,28 @@ export async function verifyPaymentRoute(c: Context): Promise<Response> {
 export async function x402ChallengeRoute(c: Context): Promise<Response> {
   try {
     const resource = '/v1/x402/challenge';
-    const appId = extractAppId(c);
-    const wallet = getWallet(c.env);
+    const configuredWallet = getConfiguredWallet(c.env);
+    const demoAllowed = isUnsettledDemoAllowed(c.env);
+    const facilitatorUrl = typeof c.env?.X402_FACILITATOR_URL === 'string'
+      ? c.env.X402_FACILITATOR_URL.trim()
+      : '';
+    const wallet = configuredWallet || (demoAllowed ? getWallet(c.env) : null);
 
     // Check for X-Payment header (payment proof from agent)
     const paymentHeader = c.req.header('x-payment');
 
     if (!paymentHeader) {
+      if (!wallet) {
+        return c.json({
+          error: 'X402_WALLET_NOT_CONFIGURED',
+          message: 'x402 payments are not configured on this server (BOTCHA_PAYMENT_WALLET not set).',
+        }, 503);
+      }
+
       // No payment → return 402 with payment requirements
       const descriptor = buildPaymentRequiredDescriptor(resource, {
         description: `Pay ${VERIFICATION_PRICE_HUMAN} USDC to receive a BOTCHA verified agent token. Skip the challenge, pay to prove you're a trusted agent.`,
         payTo: wallet,
-        appId,
       });
 
       return c.json({
@@ -233,6 +273,24 @@ export async function x402ChallengeRoute(c: Context): Promise<Response> {
       });
     }
 
+    // Refuse minting tokens without an explicitly configured receiving wallet
+    if (!wallet) {
+      return c.json({
+        verified: false,
+        error: 'X402_WALLET_NOT_CONFIGURED',
+        message: 'BOTCHA_PAYMENT_WALLET is not configured on this server; cannot accept payments or mint tokens.',
+      }, 503);
+    }
+
+    // Refuse minting tokens without on-chain facilitator settlement unless demo mode is explicitly opted in
+    if (!facilitatorUrl && !demoAllowed) {
+      return c.json({
+        verified: false,
+        error: 'X402_SETTLEMENT_UNAVAILABLE',
+        message: 'On-chain x402 settlement facilitator (X402_FACILITATOR_URL) is not configured. Payment token minting is disabled.',
+      }, 503);
+    }
+
     // Parse payment proof
     const proof = parsePaymentHeader(paymentHeader);
     if (!proof) {
@@ -243,7 +301,7 @@ export async function x402ChallengeRoute(c: Context): Promise<Response> {
       }, 400);
     }
 
-    // Verify payment
+    // Verify payment signature and replay protection
     const verification = await verifyX402Payment(
       proof,
       c.env.NONCES,
@@ -260,12 +318,61 @@ export async function x402ChallengeRoute(c: Context): Promise<Response> {
         errorCode: verification.errorCode,
       }, 402, {
         'X-Payment-Required': JSON.stringify(
-          buildPaymentRequiredDescriptor(resource, { payTo: wallet, appId })
+          buildPaymentRequiredDescriptor(resource, { payTo: wallet })
         ),
       });
     }
 
-    // Payment verified — issue BOTCHA token
+    // Confirm on-chain settlement via configured facilitator when present
+    if (facilitatorUrl) {
+      const urlCheck = validateExternalUrl(facilitatorUrl);
+      if (!urlCheck.valid) {
+        return c.json({
+          verified: false,
+          error: 'X402_SETTLEMENT_UNAVAILABLE',
+          message: 'Configured X402_FACILITATOR_URL is invalid.',
+        }, 503);
+      }
+
+      try {
+        const settleRes = await safeFetch(urlCheck.normalizedUrl, {
+          method: 'POST',
+          timeoutMs: 8000,
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            payment: paymentHeader,
+            proof,
+            payTo: wallet,
+            amount: VERIFICATION_PRICE_USDC_UNITS,
+          }),
+        });
+        if (!settleRes.ok) {
+          return c.json({
+            verified: false,
+            error: 'SETTLEMENT_FAILED',
+            message: `Facilitator settlement rejected with HTTP ${settleRes.status}`,
+          }, 402);
+        }
+        const settleBody = await settleRes.json().catch(() => ({})) as { settled?: boolean; success?: boolean };
+        if (!settleBody.settled && !settleBody.success) {
+          return c.json({
+            verified: false,
+            error: 'SETTLEMENT_FAILED',
+            message: 'Facilitator did not confirm on-chain settlement.',
+          }, 402);
+        }
+      } catch (err) {
+        return c.json({
+          verified: false,
+          error: 'X402_SETTLEMENT_UNAVAILABLE',
+          message: `Facilitator settlement request failed: ${err instanceof Error ? err.message : 'Unknown error'}`,
+        }, 503);
+      }
+    }
+
+    // Security invariant: NEVER bind an unauthenticated ?app_id= or X-App-Id into
+    // a minted JWT on /v1/x402/challenge. Omitting app_id ensures payment-minted
+    // tokens cannot be used to impersonate or access any tenant's validateTAPAppAccess routes.
     const signingKey = getSigningKey(c.env);
     const tokenStart = Date.now();
     const tokenResult = await issueTokenForPayment(
@@ -274,7 +381,7 @@ export async function x402ChallengeRoute(c: Context): Promise<Response> {
       {
         payer: verification.payer!,
         paymentId: verification.txHash!,
-        appId,
+        appId: undefined,
         audience: 'botcha-x402-verified',
         solveTimeMs: 0, // payment-based, no solve time
       },
@@ -291,7 +398,7 @@ export async function x402ChallengeRoute(c: Context): Promise<Response> {
       tx_hash: verification.txHash!,
       resource,
       nonce: proof.payload.nonce,
-      botcha_app_id: appId,
+      botcha_app_id: undefined,
       access_token: tokenResult.access_token,
       verified_at: Math.floor(Date.now() / 1000),
       status: 'verified',
@@ -354,7 +461,8 @@ export async function x402ChallengeRoute(c: Context): Promise<Response> {
  */
 export async function agentOnlyX402Route(c: Context): Promise<Response> {
   const resource = '/agent-only/x402';
-  const wallet = getWallet(c.env);
+  const configuredWallet = getConfiguredWallet(c.env);
+  const wallet = configuredWallet || (isUnsettledDemoAllowed(c.env) ? getWallet(c.env) : null);
 
   // ---- Step 1: BOTCHA Bearer token verification ----
   const authHeader = c.req.header('authorization');
@@ -389,6 +497,13 @@ export async function agentOnlyX402Route(c: Context): Promise<Response> {
   }
 
   // ---- Step 2: x402 payment verification ----
+  if (!wallet) {
+    return c.json({
+      error: 'X402_WALLET_NOT_CONFIGURED',
+      message: 'BOTCHA_PAYMENT_WALLET is not configured on this server.',
+    }, 503);
+  }
+
   const paymentHeader = c.req.header('x-payment');
   if (!paymentHeader) {
     const descriptor = buildPaymentRequiredDescriptor(resource, {
@@ -528,18 +643,22 @@ export async function x402WebhookRoute(c: Context): Promise<Response> {
       return c.json({ error: 'Invalid JSON payload' }, 400);
     }
 
-    // Validate webhook signature if secret is configured
-    const webhookSecret = c.env.BOTCHA_WEBHOOK_SECRET;
-    const signatureHeader = c.req.header('x-botcha-signature') || c.req.header('x-webhook-signature');
+    // Fail closed: require BOTCHA_WEBHOOK_SECRET to be configured
+    const webhookSecret = c.env?.BOTCHA_WEBHOOK_SECRET;
+    if (!webhookSecret) {
+      return c.json({
+        error: 'WEBHOOK_SECRET_NOT_CONFIGURED',
+        message: 'BOTCHA_WEBHOOK_SECRET is not configured on this server',
+      }, 503);
+    }
 
-    if (webhookSecret) {
-      if (!signatureHeader) {
-        return c.json({ error: 'Missing webhook signature' }, 401);
-      }
-      const sigValid = await verifyWebhookSignature(rawBody, signatureHeader, webhookSecret);
-      if (!sigValid) {
-        return c.json({ error: 'Invalid webhook signature' }, 401);
-      }
+    const signatureHeader = c.req.header('x-botcha-signature') || c.req.header('x-webhook-signature');
+    if (!signatureHeader) {
+      return c.json({ error: 'Missing webhook signature' }, 401);
+    }
+    const sigValid = await verifyWebhookSignature(rawBody, signatureHeader, webhookSecret);
+    if (!sigValid) {
+      return c.json({ error: 'Invalid webhook signature' }, 401);
     }
 
     // Validate required fields
@@ -668,7 +787,10 @@ async function verifyWebhookSignature(
     );
 
     // Strip "sha256=" prefix if present (GitHub webhook style)
-    const sigHex = signatureHeader.replace(/^sha256=/, '');
+    const sigHex = signatureHeader.trim().replace(/^sha256=/i, '');
+    if (!sigHex || sigHex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(sigHex)) {
+      return false;
+    }
     const sigBytes = hexToBytes(sigHex);
 
     return await crypto.subtle.verify(

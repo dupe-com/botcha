@@ -80,28 +80,40 @@ def verify_botcha_token(
 
     try:
         payload: Optional[dict] = None
+        verified_via_jwks = False
 
         if jwks_url and secret:
-            # Both provided: try JWKS first, fall back to secret
+            # Both provided: try JWKS first, fall back to secret only for key/signature/algorithm mismatch
             try:
                 payload = _decode_with_jwks(token, jwks_url, jwks_cache_ttl, options)
+                verified_via_jwks = True
+            except (
+                jwt.ExpiredSignatureError,
+                jwt.InvalidAudienceError,
+                jwt.InvalidIssuerError,
+                jwt.ImmatureSignatureError,
+                jwt.MissingRequiredClaimError,
+            ):
+                raise
             except Exception:
                 payload = _decode_with_secret(token, secret, options)
         elif jwks_url:
             # JWKS-only mode
             payload = _decode_with_jwks(token, jwks_url, jwks_cache_ttl, options)
+            verified_via_jwks = True
+        else:
+            # Secret-only mode (legacy)
+            assert secret is not None  # guaranteed by earlier check
+            payload = _decode_with_secret(token, secret, options)
 
-            # Validate issuer when using JWKS mode
+        # Validate issuer whenever verified via JWKS (both JWKS-only and dual-mode)
+        if verified_via_jwks:
             iss = payload.get("iss")
             if not iss or iss != "botcha.ai":
                 return VerifyResult(
                     valid=False,
                     error=f"Invalid issuer claim: expected 'botcha.ai', got '{iss}'",
                 )
-        else:
-            # Secret-only mode (legacy)
-            assert secret is not None  # guaranteed by earlier check
-            payload = _decode_with_secret(token, secret, options)
 
         # Check token type (must be access token, not refresh token)
         token_type = payload.get("type")
@@ -150,18 +162,21 @@ def _decode_with_jwks(
     cache_ttl: int,
     options: Optional[VerifyOptions],
 ) -> dict:
-    """Decode and verify a token using a JWKS endpoint (ES256 + HS256)."""
+    """Decode and verify a token using a JWKS endpoint (ES256 only)."""
     jwks_client = _get_jwks_client(jwks_url, cache_ttl)
     signing_key = jwks_client.get_signing_key_from_jwt(token)
 
-    decode_kwargs: dict = {
-        "algorithms": ["ES256", "HS256"],
-        "options": {
-            "require": ["sub", "iat", "exp", "jti"],
-        },
+    decode_options: dict = {
+        "require": ["sub", "iat", "exp", "jti"],
     }
-    if options and options.audience:
+    decode_kwargs: dict = {
+        "algorithms": ["ES256"],
+        "options": decode_options,
+    }
+    if options and options.audience is not None:
         decode_kwargs["audience"] = options.audience
+    else:
+        decode_options["verify_aud"] = False
 
     return jwt.decode(token, signing_key.key, **decode_kwargs)
 
@@ -172,14 +187,17 @@ def _decode_with_secret(
     options: Optional[VerifyOptions],
 ) -> dict:
     """Decode and verify a token using a shared secret (HS256)."""
+    decode_options: dict = {
+        "require": ["sub", "iat", "exp", "jti"],
+    }
     decode_kwargs: dict = {
         "algorithms": ["HS256"],
-        "options": {
-            "require": ["sub", "iat", "exp", "jti"],
-        },
+        "options": decode_options,
     }
-    if options and options.audience:
+    if options and options.audience is not None:
         decode_kwargs["audience"] = options.audience
+    else:
+        decode_options["verify_aud"] = False
 
     return jwt.decode(token, secret, **decode_kwargs)
 

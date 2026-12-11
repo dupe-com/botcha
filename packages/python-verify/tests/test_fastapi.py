@@ -141,3 +141,53 @@ def test_fastapi_auto_error_false(secret):
     # Should return 200 with custom response instead of 401
     assert response.status_code == 200
     assert response.json()["message"] == "no token"
+
+
+def test_fastapi_openapi_schema_does_not_expose_credentials_as_request_body(secret):
+    """Verify BotchaVerify registers HTTPBearer securityScheme and NOT a requestBody field."""
+    app = FastAPI()
+    botcha = BotchaVerify(secret=secret)
+
+    @app.get("/protected")
+    async def protected(token: BotchaPayload = Depends(botcha)):
+        return {"sub": token.sub}
+
+    schema = app.openapi()
+    get_op = schema["paths"]["/protected"]["get"]
+
+    # Must NOT generate a requestBody (previously caused by HTTPAuthorizationCredentials = None)
+    assert "requestBody" not in get_op
+    # Must register HTTPBearer in securitySchemes and apply security on the route
+    security_schemes = schema.get("components", {}).get("securitySchemes", {})
+    assert "HTTPBearer" in security_schemes
+    assert any("HTTPBearer" in sec for sec in get_op.get("security", []))
+
+
+def test_fastapi_post_endpoint_with_json_body(valid_token, secret):
+    """Verify POST endpoint with Pydantic JSON body + BotchaVerify works without body wrapping."""
+    from pydantic import BaseModel
+
+    class Item(BaseModel):
+        name: str
+        count: int
+
+    app = FastAPI()
+    botcha = BotchaVerify(secret=secret)
+
+    @app.post("/items")
+    async def create_item(item: Item, token: BotchaPayload = Depends(botcha)):
+        return {"name": item.name, "count": item.count, "sub": token.sub}
+
+    schema = app.openapi()
+    post_op = schema["paths"]["/items"]["post"]
+    body_schema = post_op["requestBody"]["content"]["application/json"]["schema"]
+    assert "$ref" in body_schema and body_schema["$ref"].endswith("/Item")
+
+    client = TestClient(app)
+    response = client.post(
+        "/items",
+        json={"name": "widget", "count": 3},
+        headers={"Authorization": f"Bearer {valid_token}"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"name": "widget", "count": 3, "sub": "test-challenge-123"}

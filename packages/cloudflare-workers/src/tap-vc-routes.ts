@@ -19,7 +19,7 @@ import {
   getSigningPublicKeyJWK,
   type ES256SigningKeyJWK,
 } from './auth.js';
-import { TAP_ALLOWED_TOKEN_TYPES } from './tap-auth-helpers.js';
+import { TAP_ALLOWED_TOKEN_TYPES, assertAgentOwnership } from './tap-auth-helpers.js';
 import {
   generateBotchaDIDDocument,
   resolveDIDWeb,
@@ -155,6 +155,25 @@ export async function issueVCRoute(c: Context) {
     let trustLevel: 'basic' | 'verified' | 'enterprise' = 'basic';
 
     if (resolvedAgentId) {
+      const ownership = assertAgentOwnership(
+        {
+          valid: true,
+          appId,
+          agentId: tokenPayload.agent_id,
+          tokenType: tokenPayload.type,
+          sub: tokenPayload.sub,
+          isAppOwner: tokenPayload.sub === 'dashboard-session' && tokenPayload.type === 'botcha-verified',
+        },
+        resolvedAgentId
+      );
+      if (!ownership.allowed) {
+        return c.json({
+          success: false,
+          error: ownership.error,
+          message: ownership.message || 'Authenticated agent cannot issue credentials for a different agent.',
+        }, (ownership.status || 403) as 403);
+      }
+
       const agentResult = await getTAPAgent(c.env.AGENTS, resolvedAgentId);
       if (!agentResult.success || !agentResult.agent) {
         return c.json({
@@ -353,7 +372,17 @@ export async function resolveDIDRoute(c: Context) {
     }
 
     // Path parameters may be URL-encoded (e.g. "did%3Aweb%3Aexample.com")
-    const did = decodeURIComponent(rawParam);
+    let did: string;
+    try {
+      did = decodeURIComponent(rawParam);
+    } catch {
+      return c.json({
+        '@context': 'https://w3id.org/did-resolution/v1',
+        didDocument: null,
+        didResolutionMetadata: { error: 'invalidDid: Malformed URL encoding in DID parameter' },
+        didDocumentMetadata: {},
+      }, 400);
+    }
 
     // Validate DID format before attempting resolution
     const parsed = parseDID(did);
@@ -398,7 +427,8 @@ export async function resolveDIDRoute(c: Context) {
     // Resolve external did:web
     const result = await resolveDIDWeb(did);
 
-    const statusCode = result.didDocument ? 200 : 404;
+    const isInvalidDid = result.didResolutionMetadata.error?.startsWith('invalidDid');
+    const statusCode = result.didDocument ? 200 : isInvalidDid ? 400 : 404;
     return c.json(result, statusCode);
   } catch (error) {
     console.error('DID resolution route error:', error);

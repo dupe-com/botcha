@@ -1127,9 +1127,24 @@ function toolGetFeature(params: Record<string, unknown>): unknown {
   };
 }
 
+const MAX_SEARCH_QUERY_LENGTH = 500;
+const MAX_SEARCH_TERMS = 20;
+
+function countSubstringOccurrences(haystack: string, needle: string): number {
+  if (!needle) return 0;
+  let count = 0;
+  let pos = 0;
+  while ((pos = haystack.indexOf(needle, pos)) !== -1) {
+    count++;
+    pos += needle.length;
+  }
+  return count;
+}
+
 function toolSearchDocs(params: Record<string, unknown>): unknown {
-  const query = (params.query as string || '').toLowerCase();
-  const terms = query.split(/\s+/).filter(Boolean);
+  const rawQuery = typeof params.query === 'string' ? params.query : '';
+  const query = rawQuery.slice(0, MAX_SEARCH_QUERY_LENGTH).toLowerCase();
+  const terms = query.split(/\s+/).filter(Boolean).slice(0, MAX_SEARCH_TERMS);
 
   const results: Array<{ feature: string; name: string; category: string; relevance: number; excerpt: string }> = [];
 
@@ -1140,8 +1155,7 @@ function toolSearchDocs(params: Record<string, unknown>): unknown {
     ].join(' ').toLowerCase();
 
     const relevance = terms.reduce((score, term) => {
-      const matches = (searchText.match(new RegExp(term, 'g')) || []).length;
-      return score + matches;
+      return score + countSubstringOccurrences(searchText, term);
     }, 0);
 
     if (relevance > 0) {
