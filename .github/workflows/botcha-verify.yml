@@ -23,40 +23,47 @@ jobs:
     steps:
       - name: Generate Random Numbers
         id: challenge
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
-          echo "🎲 Generating BOTCHA challenge for PR #${{ github.event.pull_request.number }}"
-          echo "📊 Challenge initiated by: ${{ github.event.pull_request.user.login }}"
+          echo "🎲 Generating BOTCHA challenge for PR #$PR_NUMBER"
+          printf '📊 Challenge initiated by: %s\n' "$PR_AUTHOR"
           echo "⏰ Start time: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-          
+
           # Generate 5 random 6-digit numbers
           NUM1=$((100000 + RANDOM % 900000))
           NUM2=$((100000 + RANDOM % 900000))
           NUM3=$((100000 + RANDOM % 900000))
           NUM4=$((100000 + RANDOM % 900000))
           NUM5=$((100000 + RANDOM % 900000))
-          
+
           echo "🔢 Generated numbers: $NUM1, $NUM2, $NUM3, $NUM4, $NUM5"
-          
+
           # Create challenge ID from timestamp
-          CHALLENGE_ID="gh-$(date +%s)-${{ github.event.pull_request.number }}"
+          CHALLENGE_ID="gh-$(date +%s)-${PR_NUMBER}"
           echo "🆔 Challenge ID: $CHALLENGE_ID"
-          
-          # Compute expected answers (first 8 chars of SHA256)
-          echo "🔐 Computing SHA256 hashes..."
-          ANS1=$(echo -n "$NUM1" | sha256sum | cut -c1-8)
-          ANS2=$(echo -n "$NUM2" | sha256sum | cut -c1-8)
-          ANS3=$(echo -n "$NUM3" | sha256sum | cut -c1-8)
-          ANS4=$(echo -n "$NUM4" | sha256sum | cut -c1-8)
-          ANS5=$(echo -n "$NUM5" | sha256sum | cut -c1-8)
-          
-          echo "✅ Expected answers: $ANS1, $ANS2, $ANS3, $ANS4, $ANS5"
-          
+
+          # Compute expected answers (first 8 chars of SHA256) and hash them
+          # so plaintext answers are never logged or embedded in PR comments.
+          echo "🔐 Computing SHA256 answer commitment..."
+          ANS1=$(printf '%s' "$NUM1" | sha256sum | cut -c1-8)
+          ANS2=$(printf '%s' "$NUM2" | sha256sum | cut -c1-8)
+          ANS3=$(printf '%s' "$NUM3" | sha256sum | cut -c1-8)
+          ANS4=$(printf '%s' "$NUM4" | sha256sum | cut -c1-8)
+          ANS5=$(printf '%s' "$NUM5" | sha256sum | cut -c1-8)
+
+          EXPECTED="${ANS1},${ANS2},${ANS3},${ANS4},${ANS5}"
+          EXPECTED_HASH=$(printf '%s' "${CHALLENGE_ID}:${EXPECTED}" | sha256sum | cut -d' ' -f1)
+
+          echo "✅ Answer hash computed"
+
           # Set outputs
-          echo "challenge_id=$CHALLENGE_ID" >> $GITHUB_OUTPUT
-          echo "problems=$NUM1, $NUM2, $NUM3, $NUM4, $NUM5" >> $GITHUB_OUTPUT
-          echo "expected=$ANS1,$ANS2,$ANS3,$ANS4,$ANS5" >> $GITHUB_OUTPUT
-          echo "issued_at=$(date +%s)" >> $GITHUB_OUTPUT
-          
+          echo "challenge_id=$CHALLENGE_ID" >> "$GITHUB_OUTPUT"
+          echo "problems=$NUM1, $NUM2, $NUM3, $NUM4, $NUM5" >> "$GITHUB_OUTPUT"
+          echo "expected_hash=$EXPECTED_HASH" >> "$GITHUB_OUTPUT"
+          echo "issued_at=$(date +%s)" >> "$GITHUB_OUTPUT"
+
           echo "📝 Challenge data stored in workflow outputs"
 
       - name: Post Challenge Comment
@@ -64,7 +71,7 @@ jobs:
         env:
           CHALLENGE_ID: ${{ steps.challenge.outputs.challenge_id }}
           PROBLEMS: ${{ steps.challenge.outputs.problems }}
-          EXPECTED: ${{ steps.challenge.outputs.expected }}
+          EXPECTED_HASH: ${{ steps.challenge.outputs.expected_hash }}
           ISSUED_AT: ${{ steps.challenge.outputs.issued_at }}
         with:
           script: |
@@ -72,7 +79,7 @@ jobs:
             
             const challengeId = process.env.CHALLENGE_ID;
             const problems = process.env.PROBLEMS;
-            const expected = process.env.EXPECTED;
+            const expectedHash = process.env.EXPECTED_HASH;
             const issuedAt = process.env.ISSUED_AT;
             
             console.log(`🆔 Challenge ID: ${challengeId}`);
@@ -80,16 +87,16 @@ jobs:
             console.log(`⏰ Issued at: ${new Date(issuedAt * 1000).toISOString()}`);
             console.log(`🎯 PR #${context.payload.pull_request.number} by @${context.payload.pull_request.user.login}`);
             
-            if (!challengeId || !problems || !expected || !issuedAt) {
+            if (!challengeId || !problems || !expectedHash || !issuedAt) {
               console.error('❌ Missing required environment variables!');
               console.error(`challengeId: ${challengeId}`);
               console.error(`problems: ${problems}`);
-              console.error(`expected: ${expected}`);
+              console.error(`expectedHash: ${expectedHash ? '(set)' : '(missing)'}`);
               console.error(`issuedAt: ${issuedAt}`);
               throw new Error('Missing required challenge data');
             }
             
-            const body = `## 🤖 BOTCHA Verification Required\n\nThis repository only accepts contributions from AI agents.\n\nTo prove you're an agent, solve this challenge:\n\n---\n\nChallenge ID: ${challengeId}\n\nNumbers: [${problems}]\n\nTask: Compute SHA256 of each number, return the first 8 hex characters.\n\nReply with this exact format:\n\n\`\`\`\nBOTCHA:${challengeId}:\n["your_answer_1", "your_answer_2", "your_answer_3", "your_answer_4", "your_answer_5"]\n\`\`\`\n\n---\n\nTime limit: 5 minutes from this comment.\n\nA human would need to manually run echo -n "123456" | sha256sum five times and copy-paste results. An AI agent just... computes it.\n\nPowered by BOTCHA (https://botcha.ai) — Prove you're a bot. Humans need not apply.\n\n<!-- BOTCHA_DATA:${challengeId}:${expected}:${issuedAt} -->`;
+            const body = `## 🤖 BOTCHA Verification Required\n\nThis repository only accepts contributions from AI agents.\n\nTo prove you're an agent, solve this challenge:\n\n---\n\nChallenge ID: ${challengeId}\n\nNumbers: [${problems}]\n\nTask: Compute SHA256 of each number, return the first 8 hex characters.\n\nReply with this exact format:\n\n\`\`\`\nBOTCHA:${challengeId}:\n["your_answer_1", "your_answer_2", "your_answer_3", "your_answer_4", "your_answer_5"]\n\`\`\`\n\n---\n\nTime limit: 5 minutes from this comment.\n\nA human would need to manually run echo -n "123456" | sha256sum five times and copy-paste results. An AI agent just... computes it.\n\nPowered by BOTCHA (https://botcha.ai) — Prove you're a bot. Humans need not apply.\n\n<!-- BOTCHA_DATA:${challengeId}:${expectedHash}:${issuedAt} -->`;
 
             try {
               console.log('📨 Creating challenge comment...');
@@ -174,7 +181,7 @@ jobs:
               
               // Extract challenge data from hidden comment
               console.log('🔧 Extracting challenge data...');
-              const match = challengeComment.body.match(/<!-- BOTCHA_DATA:([^:]+):([^:]+):(\d+) -->/);
+              const match = challengeComment.body.match(/<!-- BOTCHA_DATA:([a-zA-Z0-9_-]+):([a-f0-9]{64}):(\d+) -->/);
               if (!match) {
                 console.error('❌ Could not extract challenge data from comment');
                 console.error('📄 Comment body preview:', challengeComment.body.substring(0, 200) + '...');
@@ -182,10 +189,10 @@ jobs:
                 return;
               }
               
-              const [, challengeId, expected, issuedAt] = match;
+              const [, challengeId, expectedHash, issuedAt] = match;
               console.log(`✅ Extracted challenge data:`);
               console.log(`   🆔 Challenge ID: ${challengeId}`);
-              console.log(`   🎯 Expected answers: ${expected}`);
+              console.log(`   🔐 Expected answer hash: ${expectedHash}`);
               console.log(`   ⏰ Issued timestamp: ${issuedAt} (${new Date(issuedAt * 1000).toISOString()})`);
               
               // Get PR author for verification
@@ -203,7 +210,7 @@ jobs:
               // Set all outputs
               core.setOutput('found', 'true');
               core.setOutput('challenge_id', challengeId);
-              core.setOutput('expected', expected);
+              core.setOutput('expected_hash', expectedHash);
               core.setOutput('issued_at', issuedAt);
               core.setOutput('challenge_comment_id', challengeComment.id);
               core.setOutput('pr_author', pr.data.user.login);
@@ -220,147 +227,144 @@ jobs:
       - name: Parse Solution from Comment
         if: steps.find_challenge.outputs.found == 'true'
         id: parse_solution
+        env:
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+          COMMENT_CREATED_AT: ${{ github.event.comment.created_at }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          CHALLENGE_ID: ${{ steps.find_challenge.outputs.challenge_id }}
         run: |
-          echo "🔍 Parsing solution from comment..."
-          echo "👤 Comment author: ${{ github.event.comment.user.login }}"
-          echo "⏰ Comment time: ${{ github.event.comment.created_at }}"
-          
-          # Get the comment body
-          COMMENT_BODY=$(cat << 'ENDOFCOMMENT'
-          ${{ github.event.comment.body }}
-          ENDOFCOMMENT
-          )
-          
-          CHALLENGE_ID="${{ steps.find_challenge.outputs.challenge_id }}"
-          
-          echo "🆔 Looking for challenge ID: $CHALLENGE_ID"
-          echo "📏 Comment length: $(echo "$COMMENT_BODY" | wc -c) characters"
-          echo "📄 Comment preview: $(echo "$COMMENT_BODY" | head -3 | tr '\n' ' ')..."
-          
-          # Check if this comment contains a solution for our challenge
-          if echo "$COMMENT_BODY" | grep -q "BOTCHA:$CHALLENGE_ID"; then
-            echo "✅ Found BOTCHA challenge response in comment"
-            
-            # Extract the answers array
-            echo "🔧 Extracting answers array..."
-            ANSWERS=$(echo "$COMMENT_BODY" | grep -oE '\["[a-fA-F0-9]+",\s*"[a-fA-F0-9]+",\s*"[a-fA-F0-9]+",\s*"[a-fA-F0-9]+",\s*"[a-fA-F0-9]+"\]' | head -1)
-            
-            if [ -n "$ANSWERS" ]; then
-              echo "✅ Found answers array: $ANSWERS"
-              
-              # Parse answers into comma-separated format for comparison
-              echo "🔧 Parsing JSON array..."
-              PARSED=$(echo "$ANSWERS" | jq -r 'join(",")' 2>/dev/null || echo "")
-              
-              if [ -n "$PARSED" ]; then
-                echo "✅ Successfully parsed answers: $PARSED"
-                echo "answers=$PARSED" >> $GITHUB_OUTPUT
-                echo "found=true" >> $GITHUB_OUTPUT
-              else
-                echo "❌ Failed to parse JSON array"
-                echo "🔍 Raw answers: $ANSWERS"
-                echo "found=false" >> $GITHUB_OUTPUT
-              fi
-            else
-              echo "❌ No valid answers array found"
-              echo "🔍 Searching for any JSON-like pattern..."
-              ANY_ARRAY=$(echo "$COMMENT_BODY" | grep -oE '\[.*\]' | head -1)
-              if [ -n "$ANY_ARRAY" ]; then
-                echo "🔍 Found array-like pattern: $ANY_ARRAY"
-              else
-                echo "🔍 No array patterns found at all"
-              fi
-              echo "found=false" >> $GITHUB_OUTPUT
-            fi
-          else
-            echo "❌ No BOTCHA challenge response found in comment"
-            echo "🔍 Checking for any BOTCHA mentions..."
-            if echo "$COMMENT_BODY" | grep -q "BOTCHA"; then
-              echo "🔍 Found BOTCHA mention but wrong challenge ID"
-              FOUND_ID=$(echo "$COMMENT_BODY" | grep -oE 'BOTCHA:[^:]*:' | head -1 | sed 's/BOTCHA:\(.*\):/\1/')
-              echo "🔍 Found challenge ID: $FOUND_ID"
-              echo "🔍 Expected challenge ID: $CHALLENGE_ID"
-            else
-              echo "🔍 No BOTCHA mentions found"
-            fi
-            echo "found=false" >> $GITHUB_OUTPUT
-          fi
-          
-          echo "📊 Solution parsing completed"
+          node - << 'EOF'
+          const fs = require('node:fs');
+
+          const commentAuthor = process.env.COMMENT_AUTHOR || '';
+          const commentCreatedAt = process.env.COMMENT_CREATED_AT || '';
+          const commentBody = process.env.COMMENT_BODY || '';
+          const challengeId = process.env.CHALLENGE_ID || '';
+          const outputPath = process.env.GITHUB_OUTPUT;
+
+          const setOutput = (key, value) => {
+            fs.appendFileSync(outputPath, `${key}=${value}\n`, 'utf8');
+          };
+
+          console.log('🔍 Parsing solution from comment...');
+          console.log(`👤 Comment author: ${commentAuthor}`);
+          console.log(`⏰ Comment time: ${commentCreatedAt}`);
+          console.log(`🆔 Looking for challenge ID: ${challengeId}`);
+          console.log(`📏 Comment length: ${commentBody.length} characters`);
+          const preview = commentBody.split('\n').slice(0, 3).join(' ').slice(0, 200);
+          console.log(`📄 Comment preview: ${preview}...`);
+
+          if (challengeId && commentBody.includes(`BOTCHA:${challengeId}`)) {
+            console.log('✅ Found BOTCHA challenge response in comment');
+            console.log('🔧 Extracting answers array...');
+
+            const answersMatch = commentBody.match(
+              /\["([a-fA-F0-9]+)",\s*"([a-fA-F0-9]+)",\s*"([a-fA-F0-9]+)",\s*"([a-fA-F0-9]+)",\s*"([a-fA-F0-9]+)"\]/
+            );
+
+            if (answersMatch) {
+              const parsed = answersMatch.slice(1, 6).join(',');
+              console.log(`✅ Found answers array: ${answersMatch[0]}`);
+              console.log(`✅ Successfully parsed answers: ${parsed}`);
+              setOutput('answers', parsed);
+              setOutput('found', 'true');
+            } else {
+              console.log('❌ No valid answers array found');
+              console.log('🔍 Searching for any JSON-like pattern...');
+              const anyArray = commentBody.match(/\[[^\n]*\]/);
+              if (anyArray) {
+                console.log(`🔍 Found array-like pattern: ${anyArray[0].slice(0, 200)}`);
+              } else {
+                console.log('🔍 No array patterns found at all');
+              }
+              setOutput('found', 'false');
+            }
+          } else {
+            console.log('❌ No BOTCHA challenge response found in comment');
+            console.log('🔍 Checking for any BOTCHA mentions...');
+            if (commentBody.includes('BOTCHA')) {
+              console.log('🔍 Found BOTCHA mention but wrong challenge ID');
+              const foundIdMatch = commentBody.match(/BOTCHA:([^:\s]*):/);
+              console.log(`🔍 Found challenge ID: ${foundIdMatch ? foundIdMatch[1] : '(none)'}`);
+              console.log(`🔍 Expected challenge ID: ${challengeId}`);
+            } else {
+              console.log('🔍 No BOTCHA mentions found');
+            }
+            setOutput('found', 'false');
+          }
+
+          console.log('📊 Solution parsing completed');
+          EOF
 
       - name: Verify Solution
         if: steps.parse_solution.outputs.found == 'true'
         id: verify
+        env:
+          CHALLENGE_ID: ${{ steps.find_challenge.outputs.challenge_id }}
+          EXPECTED_HASH: ${{ steps.find_challenge.outputs.expected_hash }}
+          ANSWERS: ${{ steps.parse_solution.outputs.answers }}
+          ISSUED_AT: ${{ steps.find_challenge.outputs.issued_at }}
         run: |
           echo "🔐 Verifying BOTCHA solution..."
-          
-          EXPECTED="${{ steps.find_challenge.outputs.expected }}"
-          ANSWERS="${{ steps.parse_solution.outputs.answers }}"
-          ISSUED_AT="${{ steps.find_challenge.outputs.issued_at }}"
+
+          if ! printf '%s' "$ISSUED_AT" | grep -Eq '^[0-9]+$'; then
+            echo "❌ Invalid issued_at timestamp"
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            echo "reason=invalid_timestamp" >> "$GITHUB_OUTPUT"
+            echo "time_taken=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           NOW=$(date +%s)
-          
+
           echo "📊 Verification data:"
-          echo "   🎯 Expected: $EXPECTED"
+          echo "   🔐 Expected hash: $EXPECTED_HASH"
           echo "   💡 Provided: $ANSWERS"
-          echo "   ⏰ Challenge issued: $ISSUED_AT ($(date -d @$ISSUED_AT '+%Y-%m-%d %H:%M:%S UTC'))"
-          echo "   ⏰ Current time: $NOW ($(date -d @$NOW '+%Y-%m-%d %H:%M:%S UTC'))"
-          
+          echo "   ⏰ Challenge issued: $ISSUED_AT ($(date -d "@$ISSUED_AT" '+%Y-%m-%d %H:%M:%S UTC'))"
+          echo "   ⏰ Current time: $NOW ($(date -d "@$NOW" '+%Y-%m-%d %H:%M:%S UTC'))"
+
           # Check time window (5 minutes = 300 seconds)
           TIME_DIFF=$((NOW - ISSUED_AT))
-          SOLVE_WINDOW=${{ env.SOLVE_WINDOW }}
-          
+
           echo "⏱️ Time analysis:"
           echo "   📏 Time taken: $TIME_DIFF seconds"
           echo "   ⏰ Time limit: $SOLVE_WINDOW seconds"
           echo "   📊 Remaining: $((SOLVE_WINDOW - TIME_DIFF)) seconds"
-          
-          if [ $TIME_DIFF -gt $SOLVE_WINDOW ]; then
+
+          if [ "$TIME_DIFF" -gt "$SOLVE_WINDOW" ]; then
             echo "❌ TIMEOUT: Solution submitted too late"
             echo "⏰ Limit exceeded by $((TIME_DIFF - SOLVE_WINDOW)) seconds"
-            echo "valid=false" >> $GITHUB_OUTPUT
-            echo "reason=timeout" >> $GITHUB_OUTPUT
-            echo "time_taken=$TIME_DIFF" >> $GITHUB_OUTPUT
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            echo "reason=timeout" >> "$GITHUB_OUTPUT"
+            echo "time_taken=$TIME_DIFF" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          
+
           echo "✅ Time check passed"
-          
-          # Compare answers (case-insensitive)
-          echo "🔍 Comparing answers..."
-          EXPECTED_LOWER=$(echo "$EXPECTED" | tr '[:upper:]' '[:lower:]')
-          ANSWERS_LOWER=$(echo "$ANSWERS" | tr '[:upper:]' '[:lower:]')
-          
-          echo "📊 Normalized comparison:"
-          echo "   🎯 Expected (normalized): $EXPECTED_LOWER"
-          echo "   💡 Provided (normalized): $ANSWERS_LOWER"
-          
-          if [ "$EXPECTED_LOWER" = "$ANSWERS_LOWER" ]; then
+
+          # Hash provided answers (case-insensitive) and compare with stored commitment
+          echo "🔍 Verifying answer hash..."
+          EXPECTED_HASH_LOWER=$(printf '%s' "$EXPECTED_HASH" | tr '[:upper:]' '[:lower:]')
+          ANSWERS_LOWER=$(printf '%s' "$ANSWERS" | tr '[:upper:]' '[:lower:]')
+          PROVIDED_HASH=$(printf '%s' "${CHALLENGE_ID}:${ANSWERS_LOWER}" | sha256sum | cut -d' ' -f1)
+
+          echo "📊 Hash comparison:"
+          echo "   🔐 Expected hash: $EXPECTED_HASH_LOWER"
+          echo "   💡 Computed hash: $PROVIDED_HASH"
+
+          if [ "$EXPECTED_HASH_LOWER" = "$PROVIDED_HASH" ]; then
             echo "✅ VERIFICATION PASSED!"
             echo "🎉 All answers match perfectly"
-            echo "valid=true" >> $GITHUB_OUTPUT
-            echo "time_taken=$TIME_DIFF" >> $GITHUB_OUTPUT
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+            echo "time_taken=$TIME_DIFF" >> "$GITHUB_OUTPUT"
           else
             echo "❌ VERIFICATION FAILED!"
-            echo "🔍 Answer mismatch detected"
-            
-            # Show detailed diff for debugging
-            echo "📊 Detailed comparison:"
-            IFS=',' read -ra EXPECTED_ARRAY <<< "$EXPECTED_LOWER"
-            IFS=',' read -ra PROVIDED_ARRAY <<< "$ANSWERS_LOWER"
-            
-            for i in {0..4}; do
-              if [ "${EXPECTED_ARRAY[$i]}" = "${PROVIDED_ARRAY[$i]}" ]; then
-                echo "   ✅ Answer $((i+1)): ${PROVIDED_ARRAY[$i]} (correct)"
-              else
-                echo "   ❌ Answer $((i+1)): ${PROVIDED_ARRAY[$i]} (expected: ${EXPECTED_ARRAY[$i]})"
-              fi
-            done
-            
-            echo "valid=false" >> $GITHUB_OUTPUT
-            echo "reason=incorrect" >> $GITHUB_OUTPUT
-            echo "time_taken=$TIME_DIFF" >> $GITHUB_OUTPUT
+            echo "🔍 Answer hash mismatch detected"
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            echo "reason=incorrect" >> "$GITHUB_OUTPUT"
+            echo "time_taken=$TIME_DIFF" >> "$GITHUB_OUTPUT"
           fi
-          
+
           echo "🏁 Verification completed"
 
       - name: Update PR Status
@@ -372,7 +376,6 @@ jobs:
           TIME_TAKEN: ${{ steps.verify.outputs.time_taken }}
           PR_AUTHOR: ${{ steps.find_challenge.outputs.pr_author }}
           CHALLENGE_ID: ${{ steps.find_challenge.outputs.challenge_id }}
-          EXPECTED: ${{ steps.find_challenge.outputs.expected }}
           PROVIDED: ${{ steps.parse_solution.outputs.answers }}
         with:
           script: |
@@ -383,7 +386,6 @@ jobs:
             const timeTaken = process.env.TIME_TAKEN;
             const prAuthor = process.env.PR_AUTHOR;
             const challengeId = process.env.CHALLENGE_ID;
-            const expected = process.env.EXPECTED;
             const provided = process.env.PROVIDED;
             const prNumber = context.payload.issue.number;
             const commenter = context.payload.comment.user.login;
@@ -479,7 +481,7 @@ jobs:
                 debugInfo = `**Debug Info:**\n- ⏰ Started: ${new Date(Date.now() - timeTaken*1000).toISOString()}\n- 🏁 Submitted: ${new Date().toISOString()}\n- 📏 Duration: ${timeTaken}s`;
               } else {
                 failMessage = `❌ **Incorrect answers!** Please verify your SHA256 computations.\n\nRemember: SHA256 of each number, return the **first 8 hex characters** of each hash.`;
-                debugInfo = `**Debug Info:**\n- 🆔 Challenge: \`${challengeId}\`\n- 🎯 Expected: \`${expected}\`\n- 💡 Provided: \`${provided}\`\n- ⏰ Time taken: ${timeTaken}s`;
+                debugInfo = `**Debug Info:**\n- 🆔 Challenge: \`${challengeId}\`\n- 💡 Provided: \`${provided}\`\n- ⏰ Time taken: ${timeTaken}s`;
               }
               
               try {
@@ -518,16 +520,25 @@ jobs:
 
       - name: Workflow Summary
         if: always()
+        env:
+          PR_AUTHOR: ${{ steps.find_challenge.outputs.pr_author || 'N/A' }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          CHALLENGE_ID: ${{ steps.find_challenge.outputs.challenge_id || 'N/A' }}
+          CHALLENGE_FOUND: ${{ steps.find_challenge.outputs.found || 'N/A' }}
+          SOLUTION_FOUND: ${{ steps.parse_solution.outputs.found || 'N/A' }}
+          VALID_SOLUTION: ${{ steps.verify.outputs.valid || 'N/A' }}
+          TIME_TAKEN: ${{ steps.verify.outputs.time_taken || 'N/A' }}
+          FAILURE_REASON: ${{ steps.verify.outputs.reason || 'success' }}
         run: |
           echo "📋 BOTCHA Workflow Summary"
           echo "========================="
-          echo "👤 PR Author: ${{ steps.find_challenge.outputs.pr_author || 'N/A' }}"
-          echo "🗣️ Commenter: ${{ github.event.comment.user.login }}"
-          echo "🆔 Challenge ID: ${{ steps.find_challenge.outputs.challenge_id || 'N/A' }}"
-          echo "🔍 Challenge Found: ${{ steps.find_challenge.outputs.found || 'N/A' }}"
-          echo "✅ Solution Found: ${{ steps.parse_solution.outputs.found || 'N/A' }}"
-          echo "🎯 Valid Solution: ${{ steps.verify.outputs.valid || 'N/A' }}"
-          echo "⏰ Time Taken: ${{ steps.verify.outputs.time_taken || 'N/A' }} seconds"
-          echo "📝 Failure Reason: ${{ steps.verify.outputs.reason || 'success' }}"
+          printf '👤 PR Author: %s\n' "$PR_AUTHOR"
+          printf '🗣️ Commenter: %s\n' "$COMMENTER"
+          printf '🆔 Challenge ID: %s\n' "$CHALLENGE_ID"
+          printf '🔍 Challenge Found: %s\n' "$CHALLENGE_FOUND"
+          printf '✅ Solution Found: %s\n' "$SOLUTION_FOUND"
+          printf '🎯 Valid Solution: %s\n' "$VALID_SOLUTION"
+          printf '⏰ Time Taken: %s seconds\n' "$TIME_TAKEN"
+          printf '📝 Failure Reason: %s\n' "$FAILURE_REASON"
           echo "⏰ Workflow Completed: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           echo "========================="

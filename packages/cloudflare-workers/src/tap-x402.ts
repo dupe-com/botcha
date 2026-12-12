@@ -313,8 +313,18 @@ export async function verifyX402Payment(
       };
     }
 
-    // 5. Replay protection: check nonce hasn't been used
-    const nonceKey = `x402_nonce:${payload.nonce.toLowerCase()}`;
+    // 5. Replay protection: normalize nonce (strip optional 0x prefix, lowercase)
+    // so 0xabc... and abc... always map to the exact same KV key.
+    const normalizedNonce = normalizeHex(payload.nonce).toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(normalizedNonce)) {
+      return {
+        verified: false,
+        valid: false,
+        error: 'ERC-3009 signature verification failed',
+        errorCode: 'SIGNATURE_INVALID',
+      };
+    }
+    const nonceKey = getX402NonceKey(payload.nonce);
     const existingNonce = await noncesKV.get(nonceKey);
     if (existingNonce) {
       return {
@@ -431,6 +441,13 @@ const USDC_VERSION_HASH = keccak_256(utf8ToBytes('2'));
 
 function normalizeHex(value: string): string {
   return value.replace(/^0x/i, '');
+}
+
+/**
+ * Compute the canonical KV key for an x402 replay-protection nonce.
+ */
+export function getX402NonceKey(nonce: string): string {
+  return `x402_nonce:${normalizeHex(nonce).toLowerCase()}`;
 }
 
 function isHexAddress(value: string): boolean {
@@ -625,18 +642,28 @@ export async function processWebhookEvent(
           await storePaymentRecord(noncesKV, existing);
         }
 
-        // Record positive reputation event for the payer if we can map them to an agent
+        // Record positive reputation event ONLY if agent_id actually exists in agentsKV
         if (event.metadata?.agent_id) {
-          await recordPaymentReputationEvent(sessionsKV, {
-            agent_id: event.metadata.agent_id,
-            app_id: event.metadata.app_id || 'unknown',
-            action: 'auth_success',
-            metadata: {
-              tx_hash: event.tx_hash,
-              amount: event.amount,
-              event_type: 'x402_payment_settled',
-            },
-          });
+          const existingAgentRaw = await agentsKV.get(`agent:${event.metadata.agent_id}`);
+          if (existingAgentRaw) {
+            let resolvedAppId = event.metadata.app_id || 'unknown';
+            try {
+              const parsedAgent = JSON.parse(existingAgentRaw);
+              if (parsedAgent?.app_id) resolvedAppId = parsedAgent.app_id;
+            } catch {
+              // ignore malformed agent record
+            }
+            await recordPaymentReputationEvent(sessionsKV, {
+              agent_id: event.metadata.agent_id,
+              app_id: resolvedAppId,
+              action: 'auth_success',
+              metadata: {
+                tx_hash: event.tx_hash,
+                amount: event.amount,
+                event_type: 'x402_payment_settled',
+              },
+            });
+          }
         }
 
         return { handled: true, message: `Payment settled: ${event.tx_hash}` };
@@ -649,17 +676,27 @@ export async function processWebhookEvent(
           await storePaymentRecord(noncesKV, existing);
         }
 
-        // Record negative reputation event
+        // Record negative reputation event ONLY if agent_id actually exists in agentsKV
         if (event.metadata?.agent_id) {
-          await recordPaymentReputationEvent(sessionsKV, {
-            agent_id: event.metadata.agent_id,
-            app_id: event.metadata.app_id || 'unknown',
-            action: 'auth_failure',
-            metadata: {
-              tx_hash: event.tx_hash,
-              event_type: 'x402_payment_failed',
-            },
-          });
+          const existingAgentRaw = await agentsKV.get(`agent:${event.metadata.agent_id}`);
+          if (existingAgentRaw) {
+            let resolvedAppId = event.metadata.app_id || 'unknown';
+            try {
+              const parsedAgent = JSON.parse(existingAgentRaw);
+              if (parsedAgent?.app_id) resolvedAppId = parsedAgent.app_id;
+            } catch {
+              // ignore malformed agent record
+            }
+            await recordPaymentReputationEvent(sessionsKV, {
+              agent_id: event.metadata.agent_id,
+              app_id: resolvedAppId,
+              action: 'auth_failure',
+              metadata: {
+                tx_hash: event.tx_hash,
+                event_type: 'x402_payment_failed',
+              },
+            });
+          }
         }
 
         return { handled: true, message: `Payment failed: ${event.payment_id}` };

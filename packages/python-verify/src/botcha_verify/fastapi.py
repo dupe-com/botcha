@@ -3,7 +3,7 @@
 from typing import Optional
 
 try:
-    from fastapi import HTTPException, Request
+    from fastapi import Depends, HTTPException, Request
     from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 except ImportError:
     raise ImportError(
@@ -12,6 +12,10 @@ except ImportError:
 
 from .verify import verify_botcha_token, extract_bearer_token
 from .types import BotchaPayload, VerifyOptions
+
+# Shared security scheme registered as a FastAPI sub-dependency so OpenAPI
+# exposes HTTPBearer in securitySchemes instead of treating credentials as a request body.
+_bearer_security = HTTPBearer(auto_error=False)
 
 
 class BotchaVerify:
@@ -76,7 +80,7 @@ class BotchaVerify:
     async def __call__(
         self,
         request: Request,
-        credentials: Optional[HTTPAuthorizationCredentials] = None,
+        credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_security),
     ) -> Optional[BotchaPayload]:
         """
         Verify token from request Authorization header.
@@ -92,7 +96,7 @@ class BotchaVerify:
             HTTPException: If token is invalid and auto_error=True
         """
         # Extract token from Authorization header
-        if credentials:
+        if isinstance(credentials, HTTPAuthorizationCredentials):
             token = credentials.credentials
         else:
             # Manual extraction as fallback

@@ -198,6 +198,7 @@ describe('Bug 3 fix: delegation accepts string capabilities like ["browse", "sea
     mockValidateTAPAppAccess.mockResolvedValue({
       valid: true,
       appId: TEST_APP_ID,
+      agentId: TEST_AGENT_ID,
     });
   });
 

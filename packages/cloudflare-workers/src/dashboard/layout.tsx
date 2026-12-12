@@ -150,7 +150,7 @@ export const DashboardLayout: FC<PropsWithChildren<{ title?: string; appId?: str
           rel="stylesheet"
         />
         <style dangerouslySetInnerHTML={{ __html: DASHBOARD_CSS }} />
-        <script src="https://unpkg.com/htmx.org@2.0.4" />
+        <script src="https://unpkg.com/htmx.org@2.0.4" crossorigin="anonymous" referrerpolicy="no-referrer" />
       </head>
       <body>
         <nav class="dashboard-nav">
@@ -194,7 +194,7 @@ export const LoginLayout: FC<PropsWithChildren<{ title?: string; version?: strin
           rel="stylesheet"
         />
         <style dangerouslySetInnerHTML={{ __html: DASHBOARD_CSS }} />
-        <script src="https://unpkg.com/htmx.org@2.0.4" />
+        <script src="https://unpkg.com/htmx.org@2.0.4" crossorigin="anonymous" referrerpolicy="no-referrer" />
       </head>
       <body>
         <div class="login-container">

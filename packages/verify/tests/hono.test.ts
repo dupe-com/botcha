@@ -472,4 +472,119 @@ describe('Hono botchaVerify middleware', () => {
       expect(res.status).toBe(200);
     });
   });
+
+  describe('Security regressions (proxy headers, requireIp fail-closed, error propagation)', () => {
+    it('should not allow X-Forwarded-For with leading comma to bypass IP verification', async () => {
+      const token = await createTestToken({
+        sub: 'challenge-123',
+        type: 'botcha-verified',
+        jti: 'token-id-xff',
+        solveTime: 1500,
+        client_ip: '10.0.0.1',
+      });
+
+      const app = new Hono<{ Variables: { botcha: BotchaTokenPayload } }>();
+      app.use('/api/*', botchaVerify({ secret: TEST_SECRET, requireIp: true }));
+      app.get('/api/test', (c) => c.json({ success: true }));
+
+      const res = await app.request('/api/test', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Forwarded-For': ', 1.2.3.4',
+        },
+      });
+
+      expect(res.status).toBe(401);
+      const data = await res.json();
+      expect(data.message).toBe('Client IP mismatch');
+    });
+
+    it('should fail closed when requireIp is true and no client IP header is present', async () => {
+      const token = await createTestToken({
+        sub: 'challenge-123',
+        type: 'botcha-verified',
+        jti: 'token-id-no-ip',
+        solveTime: 1500,
+        client_ip: '10.0.0.1',
+      });
+
+      const app = new Hono<{ Variables: { botcha: BotchaTokenPayload } }>();
+      app.use('/api/*', botchaVerify({ secret: TEST_SECRET, requireIp: true }));
+      app.get('/api/test', (c) => c.json({ success: true }));
+
+      const res = await app.request('/api/test', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+
+      expect(res.status).toBe(401);
+      const data = await res.json();
+      expect(data.message).toBe('Client IP required for IP binding verification');
+    });
+
+    it('should ignore spoofed proxy headers when trustProxy is false', async () => {
+      const token = await createTestToken({
+        sub: 'challenge-123',
+        type: 'botcha-verified',
+        jti: 'token-id-trust-proxy-false',
+        solveTime: 1500,
+        client_ip: '203.0.113.1',
+      });
+
+      const app = new Hono<{ Variables: { botcha: BotchaTokenPayload } }>();
+      app.use(
+        '/api/*',
+        botchaVerify({
+          secret: TEST_SECRET,
+          requireIp: true,
+          trustProxy: false,
+        })
+      );
+      app.get('/api/test', (c) => c.json({ success: true }));
+
+      const res = await app.request('/api/test', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Forwarded-For': '203.0.113.1',
+          'CF-Connecting-IP': '203.0.113.1',
+        },
+      });
+
+      expect(res.status).toBe(401);
+      const data = await res.json();
+      expect(data.message).toBe('Client IP required for IP binding verification');
+    });
+
+    it('should propagate downstream route handler errors instead of swallowing them as 500 token errors', async () => {
+      const token = await createTestToken({
+        sub: 'challenge-123',
+        type: 'botcha-verified',
+        jti: 'token-id-downstream-err',
+        solveTime: 1500,
+      });
+
+      const onError = vi.fn();
+      let appErrorMessage = '';
+      const app = new Hono<{ Variables: { botcha: BotchaTokenPayload } }>();
+      app.onError((err, c) => {
+        appErrorMessage = err.message;
+        return c.json({ error: 'AppError', detail: err.message }, 502);
+      });
+      app.use('/api/*', botchaVerify({ secret: TEST_SECRET, onError }));
+      app.get('/api/test', () => {
+        throw new Error('Downstream handler exploded');
+      });
+
+      const res = await app.request('/api/test', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+
+      expect(res.status).toBe(502);
+      expect(appErrorMessage).toBe('Downstream handler exploded');
+      expect(onError).not.toHaveBeenCalled();
+    });
+  });
 });

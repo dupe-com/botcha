@@ -113,8 +113,8 @@ export const requireDashboardAuth: MiddlewareHandler<{ Bindings: Bindings; Varia
 
   const result = await verifyToken(sessionToken, c.env.JWT_SECRET, c.env);
 
-  if (!result.valid || !result.payload?.app_id) {
-  deleteCookie(c, 'botcha_session', { path: '/' });
+  if (!result.valid || !result.payload?.app_id || result.payload.sub !== 'dashboard-session') {
+    deleteCookie(c, 'botcha_session', { path: '/', httpOnly: true, secure: true, sameSite: 'Lax' });
     const isApi = c.req.header('Accept')?.includes('application/json') ||
                   c.req.header('HX-Request');
     if (isApi) {
@@ -136,17 +136,27 @@ export const requireDashboardAuth: MiddlewareHandler<{ Bindings: Bindings; Varia
  * Requires app_id in the request body.
  */
 export async function handleDashboardAuthChallenge(c: Context<{ Bindings: Bindings }>) {
-  const body = await c.req.json().catch(() => ({}));
-  const appId = (body as any).app_id as string | undefined;
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  const appId = typeof body.app_id === 'string' ? body.app_id.trim() : undefined;
+  const appSecret =
+    (typeof body.app_secret === 'string' ? body.app_secret.trim() : undefined) ||
+    c.req.header('x-app-secret')?.trim();
 
   if (!appId) {
     return c.json({ error: 'app_id is required' }, 400);
   }
 
-  // Verify the app exists
-  const appData = await c.env.APPS.get(`app:${appId}`, 'text');
-  if (!appData) {
-    return c.json({ error: 'App not found' }, 404);
+  if (!appSecret) {
+    return c.json(
+      { error: 'UNAUTHORIZED', message: 'app_secret (in body or X-App-Secret header) is required' },
+      401
+    );
+  }
+
+  // Verify app ownership via app_secret (knowing public app_id alone must NOT grant dashboard access)
+  const isValidSecret = await validateAppSecret(c.env.APPS, appId, appSecret);
+  if (!isValidSecret) {
+    return c.json({ error: 'UNAUTHORIZED', message: 'Invalid app_id or app_secret' }, 401);
   }
 
   // Generate a speed challenge (5 SHA256 hashes)
@@ -233,17 +243,32 @@ async function verifyChallengeAnswers(
  * usable as Bearer header or cookie.
  */
 export async function handleDashboardAuthVerify(c: Context<{ Bindings: Bindings }>) {
-  const body = await c.req.json().catch(() => ({}));
-  const challengeId = (body as any).challenge_id as string | undefined;
-  const answers = (body as any).answers as string[] | undefined;
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  const challengeId = typeof body.challenge_id === 'string' ? body.challenge_id : undefined;
+  const answers = body.answers as string[] | undefined;
+  const appSecret =
+    (typeof body.app_secret === 'string' ? body.app_secret.trim() : undefined) ||
+    c.req.header('x-app-secret')?.trim();
 
   if (!challengeId || !answers || !Array.isArray(answers)) {
     return c.json({ error: 'challenge_id and answers[] are required' }, 400);
   }
 
+  if (!appSecret) {
+    return c.json(
+      { error: 'UNAUTHORIZED', message: 'app_secret (in body or X-App-Secret header) is required' },
+      401
+    );
+  }
+
   const result = await verifyChallengeAnswers(c, challengeId, answers);
   if (!result) {
     return c.json({ error: 'Challenge failed: not found, expired, or wrong answers' }, 403);
+  }
+
+  const isValidSecret = await validateAppSecret(c.env.APPS, result.app_id, appSecret);
+  if (!isValidSecret) {
+    return c.json({ error: 'UNAUTHORIZED', message: 'Invalid app_secret' }, 401);
   }
 
   const sessionToken = await generateSessionToken(result.app_id, c.env.JWT_SECRET);
@@ -276,17 +301,32 @@ export async function handleDeviceCodeChallenge(c: Context<{ Bindings: Bindings 
  * device code (BOTCHA-XXXXXX) that a human can enter at /dashboard/code.
  */
 export async function handleDeviceCodeVerify(c: Context<{ Bindings: Bindings }>) {
-  const body = await c.req.json().catch(() => ({}));
-  const challengeId = (body as any).challenge_id as string | undefined;
-  const answers = (body as any).answers as string[] | undefined;
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  const challengeId = typeof body.challenge_id === 'string' ? body.challenge_id : undefined;
+  const answers = body.answers as string[] | undefined;
+  const appSecret =
+    (typeof body.app_secret === 'string' ? body.app_secret.trim() : undefined) ||
+    c.req.header('x-app-secret')?.trim();
 
   if (!challengeId || !answers || !Array.isArray(answers)) {
     return c.json({ error: 'challenge_id and answers[] are required' }, 400);
   }
 
+  if (!appSecret) {
+    return c.json(
+      { error: 'UNAUTHORIZED', message: 'app_secret (in body or X-App-Secret header) is required' },
+      401
+    );
+  }
+
   const result = await verifyChallengeAnswers(c, challengeId, answers);
   if (!result) {
     return c.json({ error: 'Challenge failed: not found, expired, or wrong answers' }, 403);
+  }
+
+  const isValidSecret = await validateAppSecret(c.env.APPS, result.app_id, appSecret);
+  if (!isValidSecret) {
+    return c.json({ error: 'UNAUTHORIZED', message: 'Invalid app_secret' }, 401);
   }
 
   // Generate device code
@@ -397,17 +437,34 @@ export async function renderDeviceCodePage(c: Context<{ Bindings: Bindings }>) {
  * Human submits device code. If valid, creates session and redirects to dashboard.
  */
 export async function handleDeviceCodeRedeem(c: Context<{ Bindings: Bindings }>) {
+  const wantsJson = c.req.header('Accept')?.includes('application/json') ?? false;
+
   // Brute-force guard for device code redemption attempts (20/hour/IP).
   const clientIp = getClientIP(c.req.raw);
   const redemptionRate = await checkRateLimit(c.env.RATE_LIMITS, `device-code:${clientIp}`, 20);
   if (!redemptionRate.allowed) {
+    if (wantsJson) {
+      return c.json({ success: false, error: 'RATE_LIMIT_EXCEEDED', message: 'Too many attempts. Try again later.' }, 429);
+    }
     return c.redirect('/dashboard/code?error=invalid');
   }
 
-  const body = await c.req.parseBody();
-  let code = (body.code as string || '').trim().toUpperCase();
+  let rawCode = '';
+  const contentType = c.req.header('content-type') || '';
+  if (contentType.includes('application/json')) {
+    const jsonBody = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+    rawCode = typeof jsonBody.code === 'string' ? jsonBody.code : '';
+  } else {
+    const body = await c.req.parseBody();
+    rawCode = typeof body.code === 'string' ? body.code : '';
+  }
+
+  let code = rawCode.trim().toUpperCase();
 
   if (!code) {
+    if (wantsJson) {
+      return c.json({ success: false, error: 'MISSING_CODE', message: 'Please enter a device code.' }, 400);
+    }
     return c.redirect('/dashboard/code?error=missing');
   }
 
@@ -418,11 +475,17 @@ export async function handleDeviceCodeRedeem(c: Context<{ Bindings: Bindings }>)
 
   const data = await redeemDeviceCode(c.env.CHALLENGES, code);
   if (!data) {
+    if (wantsJson) {
+      return c.json({ success: false, error: 'INVALID_CODE', message: 'Invalid or expired code.' }, 400);
+    }
     return c.redirect('/dashboard/code?error=invalid');
   }
 
   const sessionToken = await generateSessionToken(data.app_id, c.env.JWT_SECRET);
   setSessionCookie(c, sessionToken);
+  if (wantsJson) {
+    return c.json({ success: true, app_id: data.app_id }, 200);
+  }
   return c.redirect('/account');
 }
 
@@ -436,6 +499,14 @@ export async function handleDeviceCodeRedeem(c: Context<{ Bindings: Bindings }>)
  */
 export async function handleLogin(c: Context<{ Bindings: Bindings }>) {
   try {
+    // Per-IP brute-force protection (20 attempts/hour/IP)
+    const clientIp = getClientIP(c.req.raw);
+    const loginRate = await checkRateLimit(c.env.RATE_LIMITS, `dashboard-login:${clientIp}`, 20);
+    if (!loginRate.allowed) {
+      c.header('Retry-After', String(loginRate.retryAfter ?? 3600));
+      return c.json({ success: false, error: 'RATE_LIMIT_EXCEEDED', message: 'Too many login attempts. Please try again later.' }, 429);
+    }
+
     const body = await c.req.parseBody();
     const app_id = body.app_id as string | undefined;
     const app_secret = body.app_secret as string | undefined;
@@ -465,7 +536,7 @@ export async function handleLogin(c: Context<{ Bindings: Bindings }>) {
  * GET /dashboard/logout
  */
 export async function handleLogout(c: Context<{ Bindings: Bindings }>) {
-  deleteCookie(c, 'botcha_session', { path: '/' });
+  deleteCookie(c, 'botcha_session', { path: '/', httpOnly: true, secure: true, sameSite: 'Lax' });
   return c.redirect('/login');
 }
 
@@ -485,6 +556,14 @@ export async function handleLogout(c: Context<{ Bindings: Bindings }>) {
  * regardless of whether the email exists.
  */
 export async function handleEmailLogin(c: Context<{ Bindings: Bindings }>) {
+  // Per-IP rate limit to prevent email bombing (10 requests/hour/IP)
+  const clientIp = getClientIP(c.req.raw);
+  const emailRate = await checkRateLimit(c.env.RATE_LIMITS, `email-login:${clientIp}`, 10);
+  if (!emailRate.allowed) {
+    c.header('Retry-After', String(emailRate.retryAfter ?? 3600));
+    return c.json({ success: false, error: 'RATE_LIMIT_EXCEEDED', message: 'Too many email login requests. Please try again later.' }, 429);
+  }
+
   const body = await c.req.parseBody();
   const email = (body.email as string || '').trim().toLowerCase();
 

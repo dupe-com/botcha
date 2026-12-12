@@ -6,8 +6,8 @@
  */
 
 import type { Context } from 'hono';
-import { validateAppSecret } from './apps.js';
-import { validateTAPAppAccess } from './tap-auth-helpers.js';
+import { validateAppSecret, getApp, consumePairCode } from './apps.js';
+import { validateTAPAppAccess, type TAPAppAccessResult } from './tap-auth-helpers.js';
 import { triggerWebhook, type KVNamespace as WebhookKVNamespace } from './webhooks.js';
 import { 
   registerTAPAgent, 
@@ -120,6 +120,14 @@ function validateTAPRegistration(body: any): {
     }
   }
 
+  // Validate optional trust_level
+  if (body.trust_level !== undefined) {
+    const validTrustLevels = ['basic', 'verified', 'enterprise'];
+    if (typeof body.trust_level !== 'string' || !validTrustLevels.includes(body.trust_level)) {
+      return { valid: false, error: `Invalid trust_level. Valid: ${validTrustLevels.join(', ')}` };
+    }
+  }
+
   // Validate provider if provided
   const SUPPORTED_PROVIDERS = ['anthropic', 'openai', 'google', 'mistral', 'cohere', 'other'];
   if (body.provider !== undefined) {
@@ -158,14 +166,37 @@ function validateTAPRegistration(body: any): {
  */
 export async function registerTAPAgentRoute(c: Context) {
   try {
-    // Validate app access
-    const appAccess = await validateTAPAppAccess(c, true);
-    if (!appAccess.valid) {
-      return c.json({
-        success: false,
-        error: appAccess.error,
-        message: 'Authentication required'
-      }, (appAccess.status || 401) as 401);
+    // Validate app access (Bearer JWT or X-App-Secret + app_id for app owners)
+    let appAccess: TAPAppAccessResult;
+    let isAppOwner = false;
+
+    const appSecretHeader = c.req.header('x-app-secret')?.trim();
+    const headerOrQueryAppId = c.req.query('app_id') || c.req.header('x-app-id');
+
+    if (appSecretHeader && headerOrQueryAppId && c.env?.APPS) {
+      const secretValid = await validateAppSecret(c.env.APPS, headerOrQueryAppId, appSecretHeader);
+      if (!secretValid) {
+        return c.json({
+          success: false,
+          error: 'UNAUTHORIZED',
+          message: 'Invalid app_secret'
+        }, 401);
+      }
+      appAccess = { valid: true, appId: headerOrQueryAppId, isAppOwner: true };
+      isAppOwner = true;
+    } else {
+      appAccess = await validateTAPAppAccess(c, true);
+      if (!appAccess.valid) {
+        return c.json({
+          success: false,
+          error: appAccess.error,
+          message: 'Authentication required'
+        }, (appAccess.status || 401) as 401);
+      }
+      isAppOwner = Boolean(appAccess.isAppOwner);
+      if (!isAppOwner && appSecretHeader && c.env?.APPS) {
+        isAppOwner = await validateAppSecret(c.env.APPS, appAccess.appId!, appSecretHeader);
+      }
     }
     
     // Parse and validate request body
@@ -179,10 +210,28 @@ export async function registerTAPAgentRoute(c: Context) {
         message: validation.error
       }, 400);
     }
+
+    // Prevent callers from self-assigning 'enterprise' trust_level without app-owner credentials
+    if (body.trust_level === 'enterprise' && !isAppOwner) {
+      return c.json({
+        success: false,
+        error: 'INSUFFICIENT_PRIVILEGES',
+        message: 'trust_level "enterprise" requires app-owner credentials (X-App-Secret or dashboard session).'
+      }, 403);
+    }
     
     // If agent_id provided, update existing agent with TAP fields instead of creating a new one
     let agent: import('./tap-agents.js').TAPAgent;
     if (body.agent_id) {
+      // Enforce agent ownership: agent-scoped token cannot overwrite a different agent
+      if (!isAppOwner && appAccess.agentId && appAccess.agentId !== body.agent_id) {
+        return c.json({
+          success: false,
+          error: 'AGENT_MISMATCH',
+          message: 'Authenticated agent cannot modify a different agent.'
+        }, 403);
+      }
+
       const existing = await getTAPAgent(c.env.AGENTS, body.agent_id);
       if (!existing.success || !existing.agent) {
         return c.json({
@@ -198,6 +247,23 @@ export async function registerTAPAgentRoute(c: Context) {
           message: 'Agent does not belong to this app'
         }, 403);
       }
+
+      // Require matching agent identity token or app-owner credentials when updating
+      // an agent that already has TAP enabled OR belongs to a paired app.
+      if (!isAppOwner && (!appAccess.agentId || appAccess.agentId !== body.agent_id)) {
+        let isPairedApp = false;
+        if (c.env?.APPS) {
+          const appInfo = await getApp(c.env.APPS, appAccess.appId!);
+          isPairedApp = appInfo?.registration_policy === 'paired';
+        }
+        if (existing.agent.tap_enabled || isPairedApp) {
+          return c.json({
+            success: false,
+            error: 'AGENT_MISMATCH',
+            message: 'Updating this agent requires an agent identity token matching agent_id or app-owner credentials.'
+          }, 403);
+        }
+      }
       const now = Date.now();
       // Hash provider API key if provided — never store plaintext
       let providerKeyHash = (existing.agent as any).provider_key_hash;
@@ -210,7 +276,7 @@ export async function registerTAPAgentRoute(c: Context) {
         public_key: validation.data!.public_key ?? existing.agent.public_key,
         signature_algorithm: validation.data!.signature_algorithm ?? existing.agent.signature_algorithm,
         capabilities: validation.data!.capabilities ?? existing.agent.capabilities,
-        trust_level: validation.data!.trust_level ?? existing.agent.trust_level ?? 'basic',
+        trust_level: body.trust_level ? validation.data!.trust_level : (existing.agent.trust_level ?? 'basic'),
         tap_enabled: Boolean(validation.data!.public_key ?? existing.agent.public_key),
         key_created_at: validation.data!.public_key ? now : existing.agent.key_created_at,
         ans_name: validation.data!.ans_name ?? existing.agent.ans_name,
@@ -220,6 +286,28 @@ export async function registerTAPAgentRoute(c: Context) {
       };
       await c.env.AGENTS.put(`agent:${agent.agent_id}`, JSON.stringify(agent));
     } else {
+      // Enforce pairing policy (matching POST /v1/agents/register) when APPS KV is bound
+      if (c.env?.APPS) {
+        const appInfo = await getApp(c.env.APPS, appAccess.appId!);
+        if (appInfo?.registration_policy === 'paired') {
+          if (!body.pair_code || typeof body.pair_code !== 'string') {
+            return c.json({
+              success: false,
+              error: 'PAIR_CODE_REQUIRED',
+              message: 'This app requires a pairing code for agent registration. Ask your app owner to generate one via POST /v1/apps/:id/pair.',
+            }, 403);
+          }
+          const consumed = await consumePairCode(c.env.CHALLENGES, body.pair_code, appAccess.appId!);
+          if (!consumed) {
+            return c.json({
+              success: false,
+              error: 'INVALID_PAIR_CODE',
+              message: 'The pair_code is invalid, expired, already used, or does not belong to this app.',
+            }, 403);
+          }
+        }
+      }
+
       // Create new agent
       const result = await registerTAPAgent(
         c.env.AGENTS,
@@ -237,7 +325,12 @@ export async function registerTAPAgentRoute(c: Context) {
     };
     
     // Webhook: agent.tap.registered
-    const tapRegCtx = c.executionCtx;
+    let tapRegCtx: ExecutionContext | undefined;
+    try {
+      tapRegCtx = c.executionCtx;
+    } catch {
+      tapRegCtx = undefined;
+    }
     if (tapRegCtx?.waitUntil) {
       tapRegCtx.waitUntil(triggerWebhook(
         c.env.AGENTS as unknown as WebhookKVNamespace,
@@ -303,8 +396,10 @@ export async function getTAPAgentRoute(c: Context) {
       }, 400);
     }
 
-    // Support "me" as a shorthand for the authenticated agent
+    // Support "me" as a shorthand for the authenticated agent.
+    // If an Authorization header is supplied for any explicit ID, enforce app scoping.
     let agentId = rawId;
+    let callerAppId: string | undefined;
     if (rawId === 'me') {
       const appAccess = await validateTAPAppAccess(c, true);
       if (!appAccess.valid) {
@@ -322,6 +417,17 @@ export async function getTAPAgentRoute(c: Context) {
         }, 401);
       }
       agentId = appAccess.agentId;
+      callerAppId = appAccess.appId;
+    } else if (c.req.header('authorization')) {
+      const appAccess = await validateTAPAppAccess(c, true);
+      if (!appAccess.valid) {
+        return c.json({
+          success: false,
+          error: appAccess.error,
+          message: 'Authentication failed',
+        }, (appAccess.status || 401) as 401);
+      }
+      callerAppId = appAccess.appId;
     }
     
     const result = await getTAPAgent(c.env.AGENTS, agentId);
@@ -335,6 +441,14 @@ export async function getTAPAgentRoute(c: Context) {
     }
     
     const agent = result.agent!;
+
+    if (callerAppId && agent.app_id !== callerAppId) {
+      return c.json({
+        success: false,
+        error: 'UNAUTHORIZED',
+        message: 'Agent does not belong to this app',
+      }, 403);
+    }
     
     return c.json({
       success: true,
@@ -599,7 +713,12 @@ export async function createTAPSessionRoute(c: Context) {
     void updateAgentVerification(c.env.AGENTS, agent.agent_id, true);
 
     // Webhook: tap.session.created
-    const tapSessCtx = c.executionCtx;
+    let tapSessCtx: ExecutionContext | undefined;
+    try {
+      tapSessCtx = c.executionCtx;
+    } catch {
+      tapSessCtx = undefined;
+    }
     if (tapSessCtx?.waitUntil) {
       tapSessCtx.waitUntil(triggerWebhook(
         c.env.AGENTS as unknown as WebhookKVNamespace,
@@ -634,6 +753,15 @@ export async function createTAPSessionRoute(c: Context) {
  */
 export async function getTAPSessionRoute(c: Context) {
   try {
+    const appAccess = await validateTAPAppAccess(c, true);
+    if (!appAccess.valid) {
+      return c.json({
+        success: false,
+        error: appAccess.error,
+        message: 'Authentication required'
+      }, (appAccess.status || 401) as 401);
+    }
+
     const sessionId = c.req.param('id');
     if (!sessionId) {
       return c.json({
@@ -654,6 +782,14 @@ export async function getTAPSessionRoute(c: Context) {
     }
     
     const session = result.session!;
+
+    if (session.app_id !== appAccess.appId) {
+      return c.json({
+        success: false,
+        error: 'UNAUTHORIZED',
+        message: 'Session does not belong to this app'
+      }, 403);
+    }
     
     return c.json({
       success: true,
@@ -691,10 +827,12 @@ export async function rotateKeyRoute(c: Context) {
       return c.json({ success: false, error: 'MISSING_AGENT_ID', message: 'Agent ID is required' }, 400);
     }
     
-    // Accept either a Bearer JWT (normal flow) or x-app-secret header (recovery flow)
-    const queryAppId = c.req.query('app_id');
-    const appSecretHeader = c.req.header('x-app-secret');
+    // Accept either a Bearer JWT (normal flow / dashboard-session) or x-app-secret header (recovery flow)
+    const queryAppId = c.req.query('app_id') || c.req.header('x-app-id');
+    const appSecretHeader = c.req.header('x-app-secret')?.trim();
     let resolvedAppId: string | undefined;
+    let isAppOwner = false;
+    let callerAgentId: string | undefined;
 
     if (appSecretHeader && queryAppId) {
       const valid = await validateAppSecret((c.env as any).APPS, queryAppId, appSecretHeader);
@@ -702,12 +840,27 @@ export async function rotateKeyRoute(c: Context) {
         return c.json({ success: false, error: 'UNAUTHORIZED', message: 'Invalid app_secret' }, 401);
       }
       resolvedAppId = queryAppId;
+      isAppOwner = true;
     } else {
       const appAccess = await validateTAPAppAccess(c, true);
       if (!appAccess.valid) {
         return c.json({ success: false, error: appAccess.error, message: 'Authentication required. Provide a Bearer token or x-app-secret + app_id.' }, (appAccess.status || 401) as 401);
       }
       resolvedAppId = appAccess.appId;
+      isAppOwner = Boolean(appAccess.isAppOwner);
+      callerAgentId = appAccess.agentId;
+      if (!isAppOwner && appSecretHeader && (c.env as any).APPS) {
+        isAppOwner = await validateAppSecret((c.env as any).APPS, resolvedAppId!, appSecretHeader);
+      }
+    }
+
+    // Enforce agent ownership: requires app-owner credentials or an agent identity token matching agentId
+    if (!isAppOwner && (!callerAgentId || callerAgentId !== agentId)) {
+      return c.json({
+        success: false,
+        error: 'AGENT_MISMATCH',
+        message: 'Rotating an agent public key requires an agent identity token matching the target agent_id or app-owner credentials (X-App-Secret or dashboard session).',
+      }, 403);
     }
 
     const body = await c.req.json().catch(() => ({}));
@@ -827,14 +980,23 @@ export async function createInvoiceRoute(c: Context) {
  */
 export async function getInvoiceRoute(c: Context) {
   try {
+    const appAccess = await validateTAPAppAccess(c, true);
+    if (!appAccess.valid) {
+      return c.json({ success: false, error: appAccess.error, message: 'Authentication required' }, (appAccess.status || 401) as 401);
+    }
+
     const invoiceId = c.req.param('id');
     if (!invoiceId) {
       return c.json({ success: false, error: 'MISSING_INVOICE_ID', message: 'Invoice ID is required' }, 400);
     }
     
     const result = await getInvoice(c.env.INVOICES, invoiceId);
-    if (!result.success) {
+    if (!result.success || !result.invoice) {
       return c.json({ success: false, error: 'INVOICE_NOT_FOUND', message: result.error || 'Invoice not found' }, 404);
+    }
+
+    if (result.invoice.app_id !== appAccess.appId) {
+      return c.json({ success: false, error: 'UNAUTHORIZED', message: 'Invoice does not belong to this app' }, 403);
     }
     
     return c.json({

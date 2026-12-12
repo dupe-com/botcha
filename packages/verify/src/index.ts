@@ -28,22 +28,116 @@ type JwksCacheEntry = {
 };
 
 const DEFAULT_JWKS_CACHE_TTL_SECONDS = 3600;
+const MAX_JWKS_CACHE_SIZE = 100;
 const jwksCache = new Map<string, JwksCacheEntry>();
+
+/**
+ * Check whether a dotted-quad IPv4 string belongs to a private, loopback,
+ * link-local (including cloud metadata 169.254.169.254), CGNAT, multicast,
+ * or reserved range.
+ */
+function isPrivateOrReservedIPv4(hostname: string): boolean {
+  const parts = hostname.split('.');
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+
+  const [a, b, c] = nums;
+  if (a === 0) return true; // 0.0.0.0/8 ("this network")
+  if (a === 10) return true; // 10.0.0.0/8 (RFC 1918)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918)
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  return false;
+}
+
+/**
+ * Validate JWKS URL to prevent SSRF:
+ * - Must use https:// protocol without embedded credentials
+ * - Rejects IPv6 literals, loopback, private, link-local, metadata, and internal/single-label hosts
+ */
+function validateJwksUrl(jwksUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(jwksUrl);
+  } catch {
+    throw new Error('Invalid jwksUrl: must be a valid URL');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Invalid jwksUrl: must use https:// protocol');
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error('Invalid jwksUrl: embedded credentials are not allowed');
+  }
+
+  const rawHost = parsed.hostname.toLowerCase();
+  if (!rawHost) {
+    throw new Error('Invalid jwksUrl: missing hostname');
+  }
+
+  // Reject all IPv6 literal hosts (loopback [::1], IPv4-mapped [::ffff:...], ULA, link-local, etc.)
+  if (rawHost.startsWith('[') || rawHost.includes(':')) {
+    throw new Error('Invalid jwksUrl: IPv6 literal hosts are not allowed');
+  }
+
+  const hostname = rawHost.replace(/\.+$/, '');
+  if (
+    !hostname ||
+    !hostname.includes('.') ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname === 'metadata' ||
+    hostname === 'metadata.google.internal' ||
+    isPrivateOrReservedIPv4(hostname)
+  ) {
+    throw new Error('Invalid jwksUrl: loopback, private, link-local, and metadata hosts are not allowed');
+  }
+
+  return parsed;
+}
 
 /**
  * Get or create a cached JWKS key set function for the given URL.
  */
 function getJWKS(jwksUrl: string, jwksCacheTtl?: number): JwksResolver {
+  const parsedUrl = validateJwksUrl(jwksUrl);
   const ttlSeconds = Math.max(1, jwksCacheTtl ?? DEFAULT_JWKS_CACHE_TTL_SECONDS);
   const now = Date.now();
-  const cached = jwksCache.get(jwksUrl);
+  const cacheKey = `${jwksUrl}::${ttlSeconds}`;
+  const cached = jwksCache.get(cacheKey);
 
   if (cached && cached.expiresAt > now) {
     return cached.resolver;
   }
 
-  const resolver = createRemoteJWKSet(new URL(jwksUrl));
-  jwksCache.set(jwksUrl, {
+  // Bound cache size: prune expired entries first, then evict oldest
+  if (jwksCache.size >= MAX_JWKS_CACHE_SIZE) {
+    for (const [k, v] of jwksCache) {
+      if (v.expiresAt <= now) {
+        jwksCache.delete(k);
+      }
+    }
+    if (jwksCache.size >= MAX_JWKS_CACHE_SIZE) {
+      const oldestKey = jwksCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        jwksCache.delete(oldestKey);
+      }
+    }
+  }
+
+  const resolver = createRemoteJWKSet(parsedUrl, {
+    cacheMaxAge: ttlSeconds * 1000,
+  });
+  jwksCache.set(cacheKey, {
     resolver,
     expiresAt: now + ttlSeconds * 1000,
   });
@@ -86,30 +180,43 @@ export async function verifyBotchaToken(
 
   try {
     let payload: JWTVerifyResult['payload'];
+    let verifiedViaJwks = false;
 
     if (options.jwksUrl && options.secret) {
-      // Both provided: try JWKS first, fall back to secret
+      // Both provided: try JWKS first, fall back to secret only on non-expiry errors
       try {
         payload = (await verifyWithJWKS(token, options.jwksUrl, options.jwksCacheTtl)).payload;
-      } catch {
+        verifiedViaJwks = true;
+      } catch (jwksError: any) {
+        if (
+          jwksError?.code === 'ERR_JWT_EXPIRED' ||
+          (jwksError instanceof Error && jwksError.message.startsWith('Invalid jwksUrl:'))
+        ) {
+          throw jwksError;
+        }
         payload = (await verifyWithSecret(token, options.secret)).payload;
       }
     } else if (options.jwksUrl) {
       // JWKS-only mode
       const result = await verifyWithJWKS(token, options.jwksUrl, options.jwksCacheTtl);
       payload = result.payload;
-
-      // Validate issuer when using JWKS mode
-      const iss = payload.iss as string | undefined;
-      if (!iss || iss !== 'botcha.ai') {
-        return {
-          valid: false,
-          error: `Invalid issuer claim. Expected "botcha.ai", got "${iss || 'none'}"`,
-        };
-      }
+      verifiedViaJwks = true;
     } else {
       // Secret-only mode (legacy)
       payload = (await verifyWithSecret(token, options.secret!)).payload;
+    }
+
+    // Validate issuer: enforced in JWKS-only and dual-mode JWKS (defaults to 'botcha.ai'),
+    // and in secret-only mode whenever options.issuer is explicitly specified.
+    const expectedIssuer = options.issuer ?? (verifiedViaJwks ? 'botcha.ai' : undefined);
+    if (expectedIssuer) {
+      const iss = payload.iss as string | undefined;
+      if (!iss || iss !== expectedIssuer) {
+        return {
+          valid: false,
+          error: `Invalid issuer claim. Expected "${expectedIssuer}", got "${iss || 'none'}"`,
+        };
+      }
     }
 
     // Check token type (must be access token, not refresh token)
@@ -138,20 +245,31 @@ export async function verifyBotchaToken(
       }
     }
 
-    // Validate audience claim (if required)
+    // Validate audience claim (if required) — supports string or string[] per RFC 7519
     if (options.audience) {
-      const tokenAud = payload.aud as string | undefined;
-      if (!tokenAud || tokenAud !== options.audience) {
+      const tokenAud = payload.aud;
+      const audMatches = Array.isArray(tokenAud)
+        ? tokenAud.includes(options.audience)
+        : tokenAud === options.audience;
+      if (!audMatches) {
+        const gotAud = Array.isArray(tokenAud) ? tokenAud.join(', ') : tokenAud || 'none';
         return {
           valid: false,
-          error: `Invalid audience claim. Expected "${options.audience}", got "${tokenAud || 'none'}"`,
+          error: `Invalid audience claim. Expected "${options.audience}", got "${gotAud}"`,
         };
       }
     }
 
-    // Validate client IP binding (if required or clientIp provided)
-    const effectiveClientIp = options.clientIp || clientIp_;
-    if (effectiveClientIp && (options.requireIp || options.clientIp)) {
+    // Validate client IP binding (fail closed when requireIp is true and client IP is missing/empty)
+    const rawClientIp = options.clientIp ?? clientIp_;
+    const effectiveClientIp = typeof rawClientIp === 'string' ? rawClientIp.trim() : '';
+    if (options.requireIp && !effectiveClientIp) {
+      return {
+        valid: false,
+        error: 'Client IP required for IP binding verification',
+      };
+    }
+    if (effectiveClientIp && (options.requireIp || options.clientIp !== undefined)) {
       const tokenIp = payload.client_ip as string | undefined;
       if (!tokenIp || tokenIp !== effectiveClientIp) {
         return {
@@ -171,7 +289,7 @@ export async function verifyBotchaToken(
         jti: jti || '',
         type: payload.type as 'botcha-verified',
         solveTime: payload.solveTime as number,
-        aud: payload.aud as string | undefined,
+        aud: payload.aud as string | string[] | undefined,
         client_ip: payload.client_ip as string | undefined,
       },
     };
@@ -184,8 +302,7 @@ export async function verifyBotchaToken(
 }
 
 /**
- * Verify token using JWKS (asymmetric, ES256).
- * Accepts both ES256 and HS256 tokens to support the migration period.
+ * Verify token using JWKS (asymmetric, ES256 only).
  */
 async function verifyWithJWKS(
   token: string,
@@ -194,7 +311,7 @@ async function verifyWithJWKS(
 ): Promise<JWTVerifyResult> {
   const jwks = getJWKS(jwksUrl, jwksCacheTtl);
   return jwtVerify(token, jwks, {
-    algorithms: ['ES256', 'HS256'],
+    algorithms: ['ES256'],
   });
 }
 

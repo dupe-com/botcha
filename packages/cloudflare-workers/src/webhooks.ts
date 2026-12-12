@@ -14,8 +14,11 @@
  */
 
 import type { Context } from 'hono';
+import { getCookie } from 'hono/cookie';
 import { extractBearerToken, verifyToken, getSigningPublicKeyJWK, type ES256SigningKeyJWK } from './auth.js';
 import { TAP_ALLOWED_TOKEN_TYPES } from './tap-auth-helpers.js';
+import { validateExternalUrl, safeFetch } from './safe-fetch.js';
+import { validateAppSecret } from './apps.js';
 
 // ============ TYPES ============
 
@@ -162,50 +165,12 @@ const DELIVERY_TIMEOUT_MS = 2500;
 const WAIT_UNTIL_BUDGET_MS = 12000;
 const MAX_WEBHOOKS_PER_APP = 25;
 
-function isPrivateIPv4(hostname: string): boolean {
-  const parts = hostname.split('.').map(Number);
-  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b] = parts;
-  if (a === 10) return true;
-  if (a === 127) return true;
-  if (a === 0) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  return false;
-}
-
-function isPrivateIPv6(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  if (h === '::1') return true;
-  if (h.startsWith('fe80:')) return true; // link-local
-  if (h.startsWith('fc') || h.startsWith('fd')) return true; // unique local
-  return false;
-}
-
-function validateWebhookUrl(urlValue: string): { valid: true; normalizedUrl: string } | { valid: false; error: string; message: string } {
-  let parsed: URL;
-  try {
-    parsed = new URL(urlValue);
-  } catch {
-    return { valid: false, error: 'INVALID_URL', message: 'url must be a valid HTTPS URL' };
+export function validateWebhookUrl(urlValue: string): { valid: true; normalizedUrl: string } | { valid: false; error: string; message: string } {
+  const result = validateExternalUrl(urlValue);
+  if (!result.valid) {
+    return { valid: false, error: result.error, message: result.message };
   }
-
-  if (parsed.protocol !== 'https:') {
-    return { valid: false, error: 'INVALID_URL', message: 'url must use https:// scheme' };
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  if (host === 'localhost' || host.endsWith('.localhost') || host === '0.0.0.0') {
-    return { valid: false, error: 'UNSAFE_URL', message: 'localhost and loopback webhook URLs are not allowed' };
-  }
-
-  if (isPrivateIPv4(host) || isPrivateIPv6(host)) {
-    return { valid: false, error: 'UNSAFE_URL', message: 'private-network webhook URLs are not allowed' };
-  }
-
-  return { valid: true, normalizedUrl: parsed.toString() };
+  return { valid: true, normalizedUrl: result.normalizedUrl };
 }
 
 function normalizeWebhookEvents(events: unknown): { valid: true; events: WebhookEventType[] } | { valid: false; message: string } {
@@ -238,7 +203,7 @@ async function attemptDelivery(
 ): Promise<{ statusCode: number | null; success: boolean; error?: string; durationMs: number }> {
   const start = Date.now();
   try {
-    const response = await fetch(url, {
+    const response = await safeFetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -247,11 +212,18 @@ async function attemptDelivery(
         'User-Agent': 'Botcha-Webhook/1.0',
       },
       body,
-      signal: AbortSignal.timeout(timeoutMs),
+      timeoutMs,
     });
+    const statusCode = response.status;
+    // Cancel/drain response body so Workers connections do not stall
+    try {
+      await response.body?.cancel();
+    } catch {
+      // ignore cancel errors
+    }
     const durationMs = Date.now() - start;
-    const success = response.status >= 200 && response.status < 300;
-    return { statusCode: response.status, success, durationMs };
+    const success = statusCode >= 200 && statusCode < 300;
+    return { statusCode, success, durationMs };
   } catch (err) {
     const durationMs = Date.now() - start;
     const error = err instanceof Error ? err.message : 'Unknown error';
@@ -392,8 +364,28 @@ async function validateAppAccess(c: Context): Promise<{
   error?: string;
   status?: number;
 }> {
+  const candidateAppId = (c.req.header('x-app-id') || c.req.query('app_id'))?.trim();
+
+  // Option 1: App-owner secret via X-App-Secret header
+  const headerAppSecret = c.req.header('x-app-secret')?.trim();
+  if (headerAppSecret) {
+    if (!candidateAppId) {
+      return { valid: false, error: 'MISSING_APP_ID', status: 400 };
+    }
+    const appsKv = (c.env as any).APPS;
+    if (!appsKv) {
+      return { valid: false, error: 'UNAUTHORIZED', status: 401 };
+    }
+    const isValidSecret = await validateAppSecret(appsKv, candidateAppId, headerAppSecret);
+    if (!isValidSecret) {
+      return { valid: false, error: 'INVALID_APP_SECRET', status: 401 };
+    }
+    return { valid: true, appId: candidateAppId };
+  }
+
+  // Option 2: Dashboard session JWT (Bearer header or botcha_session cookie)
   const authHeader = c.req.header('authorization');
-  const token = extractBearerToken(authHeader);
+  const token = extractBearerToken(authHeader) || getCookie(c, 'botcha_session');
 
   if (!token) {
     return { valid: false, error: 'UNAUTHORIZED', status: 401 };
@@ -405,9 +397,18 @@ async function validateAppAccess(c: Context): Promise<{
     return { valid: false, error: 'INVALID_TOKEN', status: 401 };
   }
 
+  // Require app-owner dashboard session — reject arbitrary challenge-only agent tokens
+  if (result.payload.sub !== 'dashboard-session') {
+    return { valid: false, error: 'FORBIDDEN', status: 403 };
+  }
+
   const jwtAppId = (result.payload as any).app_id as string | undefined;
   if (!jwtAppId) {
     return { valid: false, error: 'MISSING_APP_ID', status: 403 };
+  }
+
+  if (candidateAppId && candidateAppId !== jwtAppId) {
+    return { valid: false, error: 'APP_ID_MISMATCH', status: 403 };
   }
 
   return { valid: true, appId: jwtAppId };
@@ -422,7 +423,7 @@ async function validateAppAccess(c: Context): Promise<{
 export async function createWebhookRoute(c: Context): Promise<Response> {
   const auth = await validateAppAccess(c);
   if (!auth.valid || !auth.appId) {
-    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 401 | 403);
+    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 400 | 401 | 403);
   }
   const appId = auth.appId;
 
@@ -515,7 +516,7 @@ export async function createWebhookRoute(c: Context): Promise<Response> {
 export async function listWebhooksRoute(c: Context): Promise<Response> {
   const auth = await validateAppAccess(c);
   if (!auth.valid || !auth.appId) {
-    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 401 | 403);
+    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 400 | 401 | 403);
   }
   const appId = auth.appId;
 
@@ -546,7 +547,7 @@ export async function listWebhooksRoute(c: Context): Promise<Response> {
 export async function getWebhookRoute(c: Context): Promise<Response> {
   const auth = await validateAppAccess(c);
   if (!auth.valid || !auth.appId) {
-    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 401 | 403);
+    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 400 | 401 | 403);
   }
 
   const webhookId = c.req.param('id');
@@ -584,7 +585,7 @@ export async function getWebhookRoute(c: Context): Promise<Response> {
 export async function updateWebhookRoute(c: Context): Promise<Response> {
   const auth = await validateAppAccess(c);
   if (!auth.valid || !auth.appId) {
-    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 401 | 403);
+    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 400 | 401 | 403);
   }
 
   const webhookId = c.req.param('id');
@@ -655,7 +656,7 @@ export async function updateWebhookRoute(c: Context): Promise<Response> {
 export async function deleteWebhookRoute(c: Context): Promise<Response> {
   const auth = await validateAppAccess(c);
   if (!auth.valid || !auth.appId) {
-    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 401 | 403);
+    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 400 | 401 | 403);
   }
 
   const webhookId = c.req.param('id');
@@ -688,7 +689,7 @@ export async function deleteWebhookRoute(c: Context): Promise<Response> {
 export async function testWebhookRoute(c: Context): Promise<Response> {
   const auth = await validateAppAccess(c);
   if (!auth.valid || !auth.appId) {
-    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 401 | 403);
+    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 400 | 401 | 403);
   }
 
   const webhookId = c.req.param('id');
@@ -761,7 +762,7 @@ export async function testWebhookRoute(c: Context): Promise<Response> {
 export async function listDeliveriesRoute(c: Context): Promise<Response> {
   const auth = await validateAppAccess(c);
   if (!auth.valid || !auth.appId) {
-    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 401 | 403);
+    return c.json({ success: false, error: auth.error }, (auth.status ?? 401) as 400 | 401 | 403);
   }
 
   const webhookId = c.req.param('id');

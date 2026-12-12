@@ -36,6 +36,7 @@ export interface AnalyticsEvent {
   clientIP?: string;
   userAgent?: string;
   country?: string;
+  appId?: string;
   
   // Error details
   errorType?: string;
@@ -69,6 +70,7 @@ export async function logAnalyticsEvent(
       event.clientIP || '',
       event.country || '',
       event.errorType || '',
+      event.appId || '',
     ];
 
     const doubles: number[] = [
@@ -118,7 +120,8 @@ export async function trackChallengeGenerated(
   endpoint: string,
   request: Request,
   clientIP: string,
-  responseTimeMs: number
+  responseTimeMs: number,
+  appId?: string
 ): Promise<void> {
   await logAnalyticsEvent(analytics, {
     eventType: 'challenge_generated',
@@ -128,6 +131,7 @@ export async function trackChallengeGenerated(
     country: getCountry(request),
     userAgent: getUserAgent(request),
     responseTimeMs,
+    appId,
   });
 }
 
@@ -142,7 +146,8 @@ export async function trackChallengeVerified(
   solveTimeMs: number | undefined,
   reason: string | undefined,
   request: Request,
-  clientIP: string
+  clientIP: string,
+  appId?: string
 ): Promise<void> {
   await logAnalyticsEvent(analytics, {
     eventType: 'challenge_verified',
@@ -154,6 +159,7 @@ export async function trackChallengeVerified(
     clientIP,
     country: getCountry(request),
     userAgent: getUserAgent(request),
+    appId,
   });
 }
 
@@ -166,7 +172,8 @@ export async function trackAuthAttempt(
   success: boolean,
   endpoint: string,
   request: Request,
-  clientIP: string
+  clientIP: string,
+  appId?: string
 ): Promise<void> {
   await logAnalyticsEvent(analytics, {
     eventType: success ? 'auth_success' : 'auth_failure',
@@ -176,6 +183,7 @@ export async function trackAuthAttempt(
     clientIP,
     country: getCountry(request),
     userAgent: getUserAgent(request),
+    appId,
   });
 }
 
@@ -186,7 +194,8 @@ export async function trackRateLimitExceeded(
   analytics: AnalyticsEngineDataset | undefined,
   endpoint: string,
   request: Request,
-  clientIP: string
+  clientIP: string,
+  appId?: string
 ): Promise<void> {
   await logAnalyticsEvent(analytics, {
     eventType: 'rate_limit_exceeded',
@@ -194,6 +203,7 @@ export async function trackRateLimitExceeded(
     clientIP,
     country: getCountry(request),
     userAgent: getUserAgent(request),
+    appId,
   });
 }
 
@@ -205,7 +215,8 @@ export async function trackError(
   errorType: string,
   errorMessage: string,
   endpoint: string,
-  request: Request
+  request: Request,
+  appId?: string
 ): Promise<void> {
   await logAnalyticsEvent(analytics, {
     eventType: 'error',
@@ -213,5 +224,6 @@ export async function trackError(
     errorMessage: errorMessage.substring(0, 200), // Truncate
     endpoint,
     country: getCountry(request),
+    appId,
   });
 }

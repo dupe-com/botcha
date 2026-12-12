@@ -13,7 +13,12 @@
  */
 
 import type { Context } from 'hono';
-import { validateTAPAppAccess } from './tap-auth-helpers.js';
+import {
+  validateTAPAppAccess,
+  assertAgentOwnership,
+  validateAppOwnerAccess,
+  type TAPAppAccessResult,
+} from './tap-auth-helpers.js';
 import {
   issueAttestation,
   getAttestation,
@@ -32,13 +37,26 @@ import {
  */
 export async function issueAttestationRoute(c: Context) {
   try {
-    const appAccess = await validateTAPAppAccess(c, true);
-    if (!appAccess.valid) {
-      return c.json({
-        success: false,
-        error: appAccess.error,
-        message: 'Authentication required'
-      }, (appAccess.status || 401) as 401);
+    let appAccess: TAPAppAccessResult;
+    if (c.req.header('x-app-secret')) {
+      const ownerAccess = await validateAppOwnerAccess(c);
+      if (!ownerAccess.valid) {
+        return c.json({
+          success: false,
+          error: ownerAccess.error,
+          message: ownerAccess.message || 'Authentication required'
+        }, (ownerAccess.status || 401) as 401 | 403 | 400);
+      }
+      appAccess = { valid: true, appId: ownerAccess.appId, isAppOwner: true };
+    } else {
+      appAccess = await validateTAPAppAccess(c, true);
+      if (!appAccess.valid) {
+        return c.json({
+          success: false,
+          error: appAccess.error,
+          message: 'Authentication required'
+        }, (appAccess.status || 401) as 401);
+      }
     }
 
     const body = await c.req.json().catch(() => ({}));
@@ -50,6 +68,16 @@ export async function issueAttestationRoute(c: Context) {
         error: 'MISSING_AGENT_ID',
         message: 'agent_id is required'
       }, 400);
+    }
+
+    // Enforce agent ownership (agent-scoped token cannot mint attestations for another agent)
+    const ownership = assertAgentOwnership(appAccess, body.agent_id);
+    if (!ownership.allowed) {
+      return c.json({
+        success: false,
+        error: ownership.error,
+        message: ownership.message || 'Authenticated agent cannot issue attestations for a different agent.'
+      }, (ownership.status || 403) as 403);
     }
 
     if (!body.can || !Array.isArray(body.can) || body.can.length === 0) {
@@ -90,6 +118,7 @@ export async function issueAttestationRoute(c: Context) {
       duration_seconds: body.duration_seconds,
       delegation_id: body.delegation_id,
       metadata: body.metadata,
+      enforce_registered_capabilities: !appAccess.isAppOwner,
     };
 
     const result = await issueAttestation(
@@ -101,14 +130,16 @@ export async function issueAttestationRoute(c: Context) {
     );
 
     if (!result.success) {
+      const isCapabilityEscalation = result.error?.includes('Cannot attest');
       const status = result.error?.includes('not found') ? 404
         : result.error?.includes('does not belong') ? 403
+        : isCapabilityEscalation ? 403
         : result.error?.includes('Too many rules') ? 400
         : 400;
 
       return c.json({
         success: false,
-        error: 'ATTESTATION_ISSUANCE_FAILED',
+        error: isCapabilityEscalation ? 'CAPABILITY_ESCALATION' : 'ATTESTATION_ISSUANCE_FAILED',
         message: result.error
       }, status as any);
     }
@@ -146,6 +177,15 @@ export async function issueAttestationRoute(c: Context) {
  */
 export async function getAttestationRoute(c: Context) {
   try {
+    const appAccess = await validateTAPAppAccess(c, true);
+    if (!appAccess.valid) {
+      return c.json({
+        success: false,
+        error: appAccess.error,
+        message: 'Authentication required'
+      }, (appAccess.status || 401) as 401);
+    }
+
     const attestationId = c.req.param('id');
     if (!attestationId) {
       return c.json({
@@ -166,6 +206,14 @@ export async function getAttestationRoute(c: Context) {
     }
 
     const att = result.attestation;
+
+    if (att.app_id !== appAccess.appId) {
+      return c.json({
+        success: false,
+        error: 'UNAUTHORIZED',
+        message: 'Attestation does not belong to this app'
+      }, 403);
+    }
 
     return c.json({
       success: true,
@@ -281,13 +329,26 @@ export async function revokeAttestationRoute(c: Context) {
       }, 400);
     }
 
-    const appAccess = await validateTAPAppAccess(c, true);
-    if (!appAccess.valid) {
-      return c.json({
-        success: false,
-        error: appAccess.error,
-        message: 'Authentication required'
-      }, (appAccess.status || 401) as 401);
+    let appAccess: TAPAppAccessResult;
+    if (c.req.header('x-app-secret')) {
+      const ownerAccess = await validateAppOwnerAccess(c);
+      if (!ownerAccess.valid) {
+        return c.json({
+          success: false,
+          error: ownerAccess.error,
+          message: ownerAccess.message || 'Authentication required'
+        }, (ownerAccess.status || 401) as 401 | 403 | 400);
+      }
+      appAccess = { valid: true, appId: ownerAccess.appId, isAppOwner: true };
+    } else {
+      appAccess = await validateTAPAppAccess(c, true);
+      if (!appAccess.valid) {
+        return c.json({
+          success: false,
+          error: appAccess.error,
+          message: 'Authentication required'
+        }, (appAccess.status || 401) as 401);
+      }
     }
 
     // Verify attestation exists and belongs to this app
@@ -306,6 +367,16 @@ export async function revokeAttestationRoute(c: Context) {
         error: 'UNAUTHORIZED',
         message: 'Attestation does not belong to this app'
       }, 403);
+    }
+
+    // Enforce agent ownership (agent-scoped token cannot revoke another agent's attestation)
+    const ownership = assertAgentOwnership(appAccess, existing.attestation.agent_id);
+    if (!ownership.allowed) {
+      return c.json({
+        success: false,
+        error: ownership.error,
+        message: ownership.message || 'Authenticated agent cannot revoke attestations for a different agent.'
+      }, (ownership.status || 403) as 403);
     }
 
     const body = await c.req.json().catch(() => ({}));

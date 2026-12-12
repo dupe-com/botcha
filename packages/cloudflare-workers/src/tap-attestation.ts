@@ -73,6 +73,8 @@ export interface IssueAttestationOptions {
   duration_seconds?: number;  // default: 3600 (1 hour)
   delegation_id?: string;
   metadata?: Record<string, string>;
+  /** When true (non-owner callers), reject wildcards and rules outside agent's registered capabilities */
+  enforce_registered_capabilities?: boolean;
 }
 
 export interface AttestationResult {
@@ -237,11 +239,45 @@ export async function issueAttestation(
       return { success: false, error: 'Agent does not belong to this app' };
     }
 
+    // Enforce capability ceiling when caller is not an app owner
+    if (options.enforce_registered_capabilities) {
+      const registeredCaps = agentResult.agent.capabilities || [];
+      for (const rule of options.can) {
+        const [reqAction, reqResource] = normalizeCapability(rule).split(':', 2);
+        if (reqAction === '*') {
+          return {
+            success: false,
+            error: `Cannot attest wildcard capability "${rule}": app-owner credentials required`,
+          };
+        }
+        const matchingCaps = registeredCaps.filter(c => c.action === reqAction);
+        if (matchingCaps.length === 0) {
+          return {
+            success: false,
+            error: `Cannot attest capability "${rule}": action "${reqAction}" is not in agent's registered capabilities`,
+          };
+        }
+        const scopeAllowed = matchingCaps.some(cap => {
+          if (!cap.scope || cap.scope.length === 0 || cap.scope.includes('*')) {
+            return true;
+          }
+          return reqResource !== '*' && cap.scope.includes(reqResource);
+        });
+        if (!scopeAllowed) {
+          return {
+            success: false,
+            error: `Cannot attest capability "${rule}": resource "${reqResource}" exceeds agent's registered scope`,
+          };
+        }
+      }
+    }
+
     // Calculate expiration
-    const durationSeconds = Math.min(
-      options.duration_seconds ?? DEFAULT_DURATION,
-      MAX_DURATION
-    );
+    const rawDuration = options.duration_seconds ?? DEFAULT_DURATION;
+    if (typeof rawDuration !== 'number' || !Number.isFinite(rawDuration) || rawDuration <= 0) {
+      return { success: false, error: 'duration_seconds must be a positive finite number' };
+    }
+    const durationSeconds = Math.min(rawDuration, MAX_DURATION);
     const now = Date.now();
     const expiresAt = now + durationSeconds * 1000;
 

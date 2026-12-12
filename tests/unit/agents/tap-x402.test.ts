@@ -305,11 +305,12 @@ describe('verifyX402Payment', () => {
     expect(second.errorCode).toBe('NONCE_REPLAY');
   });
 
-  test('stores nonce in KV after successful verification', async () => {
+  test('stores normalized nonce in KV after successful verification', async () => {
     const proof = buildValidProof();
     await verifyX402Payment(proof, nonces as any);
 
-    const nonceKey = `x402_nonce:${proof.payload.nonce.toLowerCase()}`;
+    const normalizedNonce = proof.payload.nonce.replace(/^0x/i, '').toLowerCase();
+    const nonceKey = `x402_nonce:${normalizedNonce}`;
     expect(nonces.has(nonceKey)).toBe(true);
   });
 
@@ -568,8 +569,14 @@ describe('processWebhookEvent', () => {
     expect(result.handled).toBe(false);
   });
 
-  test('updates reputation when agent_id is in metadata', async () => {
+  test('updates reputation when registered agent_id is in metadata', async () => {
     const agentId = 'agent_x402_test';
+    await agents.put(`agent:${agentId}`, JSON.stringify({
+      agent_id: agentId,
+      app_id: 'app_test123',
+      name: 'x402 Test Agent',
+      created_at: Date.now(),
+    }));
 
     const event: X402WebhookEvent = {
       event_type: 'payment.settled',

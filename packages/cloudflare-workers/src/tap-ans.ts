@@ -24,6 +24,7 @@
  */
 
 import { SignJWT } from 'jose';
+import { safeFetch, validateExternalUrl } from './safe-fetch.js';
 
 export interface KVNamespace {
   get(key: string, encoding?: string): Promise<string | null>;
@@ -323,19 +324,22 @@ export async function resolveANSName(ansName: string): Promise<ANSResolutionResu
     };
   }
 
-  // Optionally fetch Agent Card from URL
+  // Optionally fetch Agent Card from URL (SSRF-hardened)
   let agentCard: Record<string, unknown> | undefined;
   if (ansRecord.url) {
-    try {
-      const cardResponse = await fetch(ansRecord.url, {
-        headers: { 'Accept': 'application/json' },
-        signal: AbortSignal.timeout(5000),
-      });
-      if (cardResponse.ok) {
-        agentCard = await cardResponse.json() as Record<string, unknown>;
+    const urlCheck = validateExternalUrl(ansRecord.url);
+    if (urlCheck.valid) {
+      try {
+        const cardResponse = await safeFetch(urlCheck.normalizedUrl, {
+          timeoutMs: 5000,
+          headers: { 'Accept': 'application/json' },
+        });
+        if (cardResponse.ok) {
+          agentCard = await cardResponse.json() as Record<string, unknown>;
+        }
+      } catch {
+        // Non-fatal: agent card fetch failed or was blocked, continue without it
       }
-    } catch {
-      // Non-fatal: agent card fetch failed, continue without it
     }
   }
 
@@ -386,16 +390,25 @@ export async function verifyANSOwnership(
   proof: ANSOwnershipProof,
   resolvedRecord: ANSTXTRecord,
 ): Promise<ANSOwnershipResult> {
-  // Determine which public key to use
-  const pubKeyB64 = proof.public_key || resolvedRecord.pub;
-
-  if (!pubKeyB64) {
+  // Always anchor key-ownership verification to the public key published in DNS.
+  // Never allow a caller-supplied proof.public_key to override or substitute for resolvedRecord.pub.
+  if (!resolvedRecord.pub) {
     return {
       verified: false,
       method: 'key-ownership',
-      error: 'No public key available in ANS record or proof. Add pub=<base64-key> to your _ans TXT record.',
+      error: 'No public key available in ANS TXT record. Add pub=<base64-key> to your _ans TXT record.',
     };
   }
+
+  if (proof.public_key && proof.public_key.trim() !== resolvedRecord.pub.trim()) {
+    return {
+      verified: false,
+      method: 'key-ownership',
+      error: 'Provided public_key does not match the public key published in the ANS TXT record.',
+    };
+  }
+
+  const pubKeyB64 = resolvedRecord.pub;
 
   try {
     // Decode base64url public key (SPKI format expected)
@@ -522,15 +535,22 @@ export async function saveANSRegistryEntry(
   kv: KVNamespace,
   entry: ANSRegistryEntry,
 ): Promise<void> {
-  const key = `ans_registry:${entry.domain}:${entry.label}`;
-  const ttlSeconds = Math.max(1, Math.floor((entry.expires_at - Date.now()) / 1000));
-  await kv.put(key, JSON.stringify(entry), { expirationTtl: ttlSeconds });
+  const domain = entry.domain.toLowerCase();
+  const label = entry.label.toLowerCase();
+  const normalizedEntry: ANSRegistryEntry = {
+    ...entry,
+    domain,
+    label,
+  };
+  const key = `ans_registry:${domain}:${label}`;
+  const ttlSeconds = Math.max(1, Math.floor((normalizedEntry.expires_at - Date.now()) / 1000));
+  await kv.put(key, JSON.stringify(normalizedEntry), { expirationTtl: ttlSeconds });
 
   // Also maintain a global index for listing
   const indexKey = 'ans_registry_index';
   const existingRaw = await kv.get(indexKey);
   const index: string[] = existingRaw ? JSON.parse(existingRaw) : [];
-  const entryKey = `${entry.domain}:${entry.label}`;
+  const entryKey = `${domain}:${label}`;
   if (!index.includes(entryKey)) {
     index.push(entryKey);
     await kv.put(indexKey, JSON.stringify(index));
@@ -545,7 +565,7 @@ export async function getANSRegistryEntry(
   domain: string,
   label: string,
 ): Promise<ANSRegistryEntry | null> {
-  const key = `ans_registry:${domain}:${label}`;
+  const key = `ans_registry:${domain.toLowerCase()}:${label.toLowerCase()}`;
   const raw = await kv.get(key);
   if (!raw) return null;
   return JSON.parse(raw) as ANSRegistryEntry;
@@ -565,7 +585,7 @@ export async function listANSRegistry(
 
   const index: string[] = JSON.parse(indexRaw);
   const limit = options?.limit ?? 100;
-  const domainFilter = options?.domain;
+  const domainFilter = options?.domain?.toLowerCase();
 
   const filtered = domainFilter
     ? index.filter(k => k.startsWith(`${domainFilter}:`))

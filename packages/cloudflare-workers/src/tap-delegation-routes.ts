@@ -53,6 +53,15 @@ export async function createDelegationRoute(c: Context) {
       }, 400);
     }
 
+    // Enforce agent ownership: requires app-owner credentials or an agent identity token matching grantor_id
+    if (!appAccess.isAppOwner && (!appAccess.agentId || appAccess.agentId !== body.grantor_id)) {
+      return c.json({
+        success: false,
+        error: 'AGENT_MISMATCH',
+        message: 'Creating a delegation requires an agent identity token matching grantor_id or app-owner credentials.'
+      }, 403);
+    }
+
     if (!body.capabilities || !Array.isArray(body.capabilities) || body.capabilities.length === 0) {
       return c.json({
         success: false,
@@ -116,7 +125,12 @@ export async function createDelegationRoute(c: Context) {
     const del = result.delegation!;
 
     // Webhook: delegation.created
-    const delCreateCtx = c.executionCtx;
+    let delCreateCtx: ExecutionContext | undefined;
+    try {
+      delCreateCtx = c.executionCtx;
+    } catch {
+      delCreateCtx = undefined;
+    }
     if (delCreateCtx?.waitUntil) {
       delCreateCtx.waitUntil(triggerWebhook(
         c.env.AGENTS as unknown as WebhookKVNamespace,
@@ -158,6 +172,15 @@ export async function createDelegationRoute(c: Context) {
  */
 export async function getDelegationRoute(c: Context) {
   try {
+    const appAccess = await validateTAPAppAccess(c, true);
+    if (!appAccess.valid) {
+      return c.json({
+        success: false,
+        error: appAccess.error,
+        message: 'Authentication required'
+      }, (appAccess.status || 401) as 401);
+    }
+
     const delegationId = c.req.param('id');
     if (!delegationId) {
       return c.json({
@@ -178,6 +201,14 @@ export async function getDelegationRoute(c: Context) {
     }
 
     const del = result.delegation;
+
+    if (del.app_id !== appAccess.appId) {
+      return c.json({
+        success: false,
+        error: 'UNAUTHORIZED',
+        message: 'Delegation does not belong to this app'
+      }, 403);
+    }
 
     return c.json({
       success: true,
@@ -332,6 +363,21 @@ export async function revokeDelegationRoute(c: Context) {
       }, 403);
     }
 
+    // Enforce agent ownership: requires app-owner credentials or an agent identity token
+    // matching the delegation's grantor or grantee.
+    if (
+      !appAccess.isAppOwner &&
+      (!appAccess.agentId ||
+        (appAccess.agentId !== existing.delegation.grantor_id &&
+         appAccess.agentId !== existing.delegation.grantee_id))
+    ) {
+      return c.json({
+        success: false,
+        error: 'AGENT_MISMATCH',
+        message: 'Revoking a delegation requires an agent identity token for the grantor or grantee, or app-owner credentials.'
+      }, 403);
+    }
+
     const body = await c.req.json().catch(() => ({}));
     const reason = body.reason || undefined;
 
@@ -348,7 +394,12 @@ export async function revokeDelegationRoute(c: Context) {
     const del = result.delegation!;
 
     // Webhook: delegation.revoked
-    const delRevokeCtx = c.executionCtx;
+    let delRevokeCtx: ExecutionContext | undefined;
+    try {
+      delRevokeCtx = c.executionCtx;
+    } catch {
+      delRevokeCtx = undefined;
+    }
     if (delRevokeCtx?.waitUntil) {
       delRevokeCtx.waitUntil(triggerWebhook(
         c.env.AGENTS as unknown as WebhookKVNamespace,

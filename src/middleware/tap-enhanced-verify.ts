@@ -80,25 +80,39 @@ const defaultTAPOptions: TAPBotchaOptions = {
  */
 export function tapEnhancedVerify(options: TAPBotchaOptions = {}) {
   const opts = { ...defaultTAPOptions, ...options };
+  const hasExplicitTrustedIssuers = options.trustedIssuers !== undefined;
   
   return async (req: Request, res: Response, next: NextFunction) => {
     const startTime = Date.now();
+    let shouldProceed = false;
     
     try {
       // Determine verification approach
-      const { mode, hasTAPHeaders, hasChallenge } = getVerificationMode(req.headers as Record<string, string>);
+      const { mode } = getVerificationMode(req.headers as Record<string, string>);
       
       let result: TAPVerificationResult;
+      const hasRequiredCapabilities = Boolean(opts.requireCapabilities && opts.requireCapabilities.length > 0);
       
       // Route to appropriate verification method
       if (mode === 'tap' && opts.tapEnabled) {
-        result = await performFullTAPVerification(req, opts);
+        result = await performFullTAPVerification(req, opts, hasExplicitTrustedIssuers);
       } else if (mode === 'signature-only' && opts.tapEnabled) {
-        result = await performSignatureOnlyVerification(req, opts);
-      } else if (mode === 'challenge-only') {
+        if (opts.requireTAP && opts.allowChallenge) {
+          // Strict/full TAP mode requires both cryptographic signature and computational challenge
+          result = await performFullTAPVerification(req, opts, hasExplicitTrustedIssuers);
+        } else {
+          result = await performSignatureOnlyVerification(req, opts, hasExplicitTrustedIssuers);
+        }
+      } else if (
+        mode === 'challenge-only' &&
+        !opts.requireTAP &&
+        !opts.requireSignature &&
+        opts.allowChallenge !== false &&
+        !hasRequiredCapabilities
+      ) {
         result = await performChallengeOnlyVerification(req, opts);
       } else {
-        // Fallback or error case
+        // Fallback or rejection case (requireTAP, requireSignature, allowChallenge: false, requireCapabilities, or tapEnabled: false)
         result = await handleVerificationFallback(req, opts, mode);
       }
       
@@ -125,11 +139,11 @@ export function tapEnhancedVerify(options: TAPBotchaOptions = {}) {
         (req as any).challengesPassed = result.challenges_passed;
         (req as any).verificationDuration = Date.now() - startTime;
         
-        return next();
+        shouldProceed = true;
+      } else {
+        // Handle verification failure
+        return sendVerificationChallenge(res, result, opts);
       }
-      
-      // Handle verification failure
-      return sendVerificationChallenge(res, result, opts);
       
     } catch (error) {
       console.error('TAP verification error:', error);
@@ -149,6 +163,10 @@ export function tapEnhancedVerify(options: TAPBotchaOptions = {}) {
         message: 'Internal verification error'
       });
     }
+
+    if (shouldProceed) {
+      return next();
+    }
   };
 }
 
@@ -159,7 +177,8 @@ export function tapEnhancedVerify(options: TAPBotchaOptions = {}) {
  */
 async function performFullTAPVerification(
   req: Request,
-  opts: TAPBotchaOptions
+  opts: TAPBotchaOptions,
+  requireIssuerPresent: boolean
 ): Promise<TAPVerificationResult> {
   const { tapHeaders } = extractTAPHeaders(req.headers as Record<string, string>);
   
@@ -184,6 +203,18 @@ async function performFullTAPVerification(
   }
   
   const agent = agentResult.agent;
+
+  // Enforce enterprise policy (algorithms, capabilities, trusted issuers)
+  const policyResult = verifyAgentPolicy(req, agent, opts, requireIssuerPresent);
+  if (!policyResult.valid) {
+    return {
+      verified: false,
+      agent_id: agent.agent_id,
+      verification_method: 'tap',
+      challenges_passed: { computational: false, cryptographic: false },
+      error: policyResult.error
+    };
+  }
   
   // Verify cryptographic signature
   const cryptoResult = await verifyCryptographicSignature(req, agent, opts);
@@ -242,7 +273,8 @@ async function performFullTAPVerification(
  */
 async function performSignatureOnlyVerification(
   req: Request,
-  opts: TAPBotchaOptions
+  opts: TAPBotchaOptions,
+  requireIssuerPresent: boolean
 ): Promise<TAPVerificationResult> {
   const { tapHeaders } = extractTAPHeaders(req.headers as Record<string, string>);
   
@@ -265,6 +297,18 @@ async function performSignatureOnlyVerification(
       error: 'Agent not found'
     };
   }
+
+  // Enforce enterprise policy (algorithms, capabilities, trusted issuers)
+  const policyResult = verifyAgentPolicy(req, agentResult.agent, opts, requireIssuerPresent);
+  if (!policyResult.valid) {
+    return {
+      verified: false,
+      agent_id: agentResult.agent.agent_id,
+      verification_method: 'signature-only',
+      challenges_passed: { computational: false, cryptographic: false },
+      error: policyResult.error
+    };
+  }
   
   // Verify signature
   const cryptoResult = await verifyCryptographicSignature(req, agentResult.agent, opts);
@@ -279,7 +323,8 @@ async function performSignatureOnlyVerification(
     },
     error: cryptoResult.error,
     metadata: {
-      signature_valid: cryptoResult.valid
+      signature_valid: cryptoResult.valid,
+      capabilities: agentResult.agent.capabilities?.map((c: TAPCapability) => c.action)
     }
   };
 }
@@ -313,7 +358,7 @@ async function performChallengeOnlyVerification(
 async function handleVerificationFallback(
   req: Request,
   opts: TAPBotchaOptions,
-  mode: string
+  _mode: string
 ): Promise<TAPVerificationResult> {
   if (opts.requireTAP) {
     return {
@@ -321,6 +366,33 @@ async function handleVerificationFallback(
       verification_method: 'tap',
       challenges_passed: { computational: false, cryptographic: false },
       error: 'TAP authentication required'
+    };
+  }
+
+  if (opts.requireSignature) {
+    return {
+      verified: false,
+      verification_method: 'signature-only',
+      challenges_passed: { computational: false, cryptographic: false },
+      error: 'Cryptographic signature required'
+    };
+  }
+
+  if (opts.requireCapabilities && opts.requireCapabilities.length > 0) {
+    return {
+      verified: false,
+      verification_method: 'tap',
+      challenges_passed: { computational: false, cryptographic: false },
+      error: `Required capabilities cannot be verified without TAP authentication: ${opts.requireCapabilities.join(', ')}`
+    };
+  }
+
+  if (opts.allowChallenge === false) {
+    return {
+      verified: false,
+      verification_method: 'signature-only',
+      challenges_passed: { computational: false, cryptographic: false },
+      error: 'Challenge-only verification is not allowed'
     };
   }
   
@@ -338,6 +410,106 @@ async function handleVerificationFallback(
 }
 
 // ============ HELPER FUNCTIONS ============
+
+/**
+ * Enforce enterprise TAP policy options: signatureAlgorithms, requireCapabilities, trustedIssuers
+ */
+function verifyAgentPolicy(
+  req: Request,
+  agent: TAPAgent,
+  opts: TAPBotchaOptions,
+  requireIssuerPresent: boolean
+): { valid: boolean; error?: string } {
+  // Check key expiration if set
+  if (agent.key_expires_at && Date.now() > agent.key_expires_at) {
+    return { valid: false, error: 'Agent cryptographic key has expired' };
+  }
+
+  // Enforce allowed signature algorithms
+  if (opts.signatureAlgorithms && opts.signatureAlgorithms.length > 0) {
+    const allowedAlgs = opts.signatureAlgorithms.map(a => a.toLowerCase());
+    if (!agent.signature_algorithm || !allowedAlgs.includes(agent.signature_algorithm.toLowerCase())) {
+      return {
+        valid: false,
+        error: `Signature algorithm '${agent.signature_algorithm || 'none'}' is not allowed`
+      };
+    }
+
+    const sigInput = req.headers['signature-input'];
+    if (typeof sigInput === 'string') {
+      const algMatch = sigInput.match(/alg="([^"]+)"/);
+      if (algMatch && !allowedAlgs.includes(algMatch[1].toLowerCase())) {
+        return {
+          valid: false,
+          error: `Signature algorithm '${algMatch[1]}' is not allowed`
+        };
+      }
+    }
+  }
+
+  // Enforce required capabilities
+  if (opts.requireCapabilities && opts.requireCapabilities.length > 0) {
+    const agentActions = new Set(
+      (agent.capabilities || []).map((c: TAPCapability) => c.action)
+    );
+    const missing = opts.requireCapabilities.filter(cap => !agentActions.has(cap as any));
+    if (missing.length > 0) {
+      return {
+        valid: false,
+        error: `Agent missing required capabilities: ${missing.join(', ')}`
+      };
+    }
+  }
+
+  // Enforce trusted issuers
+  if (opts.trustedIssuers && opts.trustedIssuers.length > 0) {
+    const allowedIssuers = opts.trustedIssuers.map(i => i.toLowerCase());
+    const agentIssuer = agent.issuer?.toLowerCase();
+
+    // Also inspect optional issuer field in x-tap-intent header if present
+    let intentIssuer: string | undefined;
+    const rawIntent = req.headers['x-tap-intent'];
+    if (typeof rawIntent === 'string') {
+      try {
+        const parsedIntent = JSON.parse(rawIntent);
+        if (typeof parsedIntent?.issuer === 'string' && parsedIntent.issuer.trim()) {
+          intentIssuer = parsedIntent.issuer.trim().toLowerCase();
+        }
+      } catch {
+        // Ignore malformed JSON here; parseTAPIntent handles intent validation
+      }
+    }
+
+    if (agentIssuer) {
+      if (!allowedIssuers.includes(agentIssuer)) {
+        return {
+          valid: false,
+          error: `Agent issuer '${agent.issuer}' is not in trusted issuers`
+        };
+      }
+      if (intentIssuer && intentIssuer !== agentIssuer) {
+        return {
+          valid: false,
+          error: `Intent issuer '${intentIssuer}' does not match agent issuer '${agent.issuer}'`
+        };
+      }
+    } else if (requireIssuerPresent) {
+      return {
+        valid: false,
+        error: 'Agent issuer is required when trustedIssuers is configured'
+      };
+    } else if (intentIssuer) {
+      if (!allowedIssuers.includes(intentIssuer)) {
+        return {
+          valid: false,
+          error: `Intent issuer '${intentIssuer}' is not in trusted issuers`
+        };
+      }
+    }
+  }
+
+  return { valid: true };
+}
 
 async function verifyCryptographicSignature(
   req: Request,

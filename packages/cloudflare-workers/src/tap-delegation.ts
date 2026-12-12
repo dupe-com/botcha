@@ -89,84 +89,159 @@ function generateDelegationId(): string {
     .join('');
 }
 
+function isValidNonNegativeFinite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isSingleCapabilitySubset(
+  parentCap: TAPCapability,
+  childCap: TAPCapability
+): { valid: boolean; error?: string } {
+  // Check scope subset
+  const parentUnrestricted = !parentCap.scope || parentCap.scope.length === 0 || parentCap.scope.includes('*');
+  if (!parentUnrestricted) {
+    // Parent has restricted scope: child MUST specify a non-empty scope that is a subset of parent's.
+    // Omitting scope or passing scope: [] would escalate to wildcard '*' and MUST be rejected.
+    if (!Array.isArray(childCap.scope) || childCap.scope.length === 0) {
+      return {
+        valid: false,
+        error: `Cannot delegate '${childCap.action}' without scope: grantor has restricted scope`,
+      };
+    }
+    for (const s of childCap.scope) {
+      if (typeof s !== 'string' || !s) {
+        return {
+          valid: false,
+          error: `Invalid scope entry for '${childCap.action}'`,
+        };
+      }
+      if (s === '*') {
+        return {
+          valid: false,
+          error: `Cannot delegate wildcard scope for '${childCap.action}': grantor has restricted scope`,
+        };
+      }
+      if (!parentCap.scope!.includes(s)) {
+        return {
+          valid: false,
+          error: `Cannot delegate scope '${s}' for '${childCap.action}': grantor lacks it`,
+        };
+      }
+    }
+  } else if (childCap.scope !== undefined) {
+    if (!Array.isArray(childCap.scope)) {
+      return {
+        valid: false,
+        error: `Invalid scope for '${childCap.action}': must be an array`,
+      };
+    }
+  }
+
+  // Validate numeric restrictions on child even when parent has none
+  if (childCap.restrictions) {
+    if (
+      childCap.restrictions.max_amount !== undefined &&
+      !isValidNonNegativeFinite(childCap.restrictions.max_amount)
+    ) {
+      return {
+        valid: false,
+        error: `Invalid max_amount for '${childCap.action}': must be a finite non-negative number`,
+      };
+    }
+    if (
+      childCap.restrictions.rate_limit !== undefined &&
+      !isValidNonNegativeFinite(childCap.restrictions.rate_limit)
+    ) {
+      return {
+        valid: false,
+        error: `Invalid rate_limit for '${childCap.action}': must be a finite non-negative number`,
+      };
+    }
+  }
+
+  // Check restrictions — child must be equal or stricter
+  if (parentCap.restrictions) {
+    if (!childCap.restrictions) {
+      // Parent has restrictions but child doesn't — child is less restrictive
+      return {
+        valid: false,
+        error: `Cannot delegate '${childCap.action}' without restrictions: grantor has restrictions`,
+      };
+    }
+
+    // max_amount: child's must be finite non-negative and <= parent's
+    if (parentCap.restrictions.max_amount !== undefined) {
+      if (
+        !isValidNonNegativeFinite(parentCap.restrictions.max_amount) ||
+        !isValidNonNegativeFinite(childCap.restrictions.max_amount) ||
+        childCap.restrictions.max_amount > parentCap.restrictions.max_amount
+      ) {
+        return {
+          valid: false,
+          error: `Cannot delegate max_amount > ${parentCap.restrictions.max_amount} for '${childCap.action}'`,
+        };
+      }
+    }
+
+    // rate_limit: child's must be finite non-negative and <= parent's
+    if (parentCap.restrictions.rate_limit !== undefined) {
+      if (
+        !isValidNonNegativeFinite(parentCap.restrictions.rate_limit) ||
+        !isValidNonNegativeFinite(childCap.restrictions.rate_limit) ||
+        childCap.restrictions.rate_limit > parentCap.restrictions.rate_limit
+      ) {
+        return {
+          valid: false,
+          error: `Cannot delegate rate_limit > ${parentCap.restrictions.rate_limit} for '${childCap.action}'`,
+        };
+      }
+    }
+  }
+
+  return { valid: true };
+}
+
 /**
  * Check if capabilitiesB is a subset of capabilitiesA.
- * 
+ *
  * A capability in B is valid if there exists a capability in A with the same
- * action, and B's scope is a subset of A's scope (or A has wildcard scope).
- * B's restrictions must be equal or stricter.
+ * action, and B's scope is a subset of A's scope (or A has wildcard/unrestricted scope).
+ * B's restrictions must be equal or stricter, and all numeric restrictions must be
+ * finite non-negative numbers.
  */
 export function isCapabilitySubset(
   parent: TAPCapability[],
   child: TAPCapability[]
 ): { valid: boolean; error?: string } {
   for (const childCap of child) {
-    // Find matching parent capability by action
-    const parentCap = parent.find(p => p.action === childCap.action);
-    if (!parentCap) {
-      return { 
-        valid: false, 
-        error: `Cannot delegate capability '${childCap.action}': grantor does not have it` 
+    // Check ALL matching parent capabilities by action (not just the first)
+    const matchingParents = parent.filter(p => p.action === childCap.action);
+    if (matchingParents.length === 0) {
+      return {
+        valid: false,
+        error: `Cannot delegate capability '${childCap.action}': grantor does not have it`,
       };
     }
 
-    // Check scope subset
-    if (childCap.scope && childCap.scope.length > 0) {
-      // If parent has no scope or wildcard, child's scope is valid
-      if (parentCap.scope && !parentCap.scope.includes('*')) {
-        for (const s of childCap.scope) {
-          if (s !== '*' && !parentCap.scope.includes(s)) {
-            return { 
-              valid: false, 
-              error: `Cannot delegate scope '${s}' for '${childCap.action}': grantor lacks it` 
-            };
-          }
-          // Child requesting wildcard but parent doesn't have it
-          if (s === '*') {
-            return { 
-              valid: false, 
-              error: `Cannot delegate wildcard scope for '${childCap.action}': grantor has restricted scope` 
-            };
-          }
-        }
+    let matched = false;
+    let firstError: string | undefined;
+    for (const parentCap of matchingParents) {
+      const check = isSingleCapabilitySubset(parentCap, childCap);
+      if (check.valid) {
+        matched = true;
+        break;
       }
+      if (!firstError) firstError = check.error;
     }
 
-    // Check restrictions — child must be equal or stricter
-    if (parentCap.restrictions) {
-      if (!childCap.restrictions) {
-        // Parent has restrictions but child doesn't — child is less restrictive
-        // This is NOT allowed: delegated capabilities must be at least as restrictive
-        return { 
-          valid: false, 
-          error: `Cannot delegate '${childCap.action}' without restrictions: grantor has restrictions` 
-        };
-      }
-      
-      // max_amount: child's must be <= parent's
-      if (parentCap.restrictions.max_amount !== undefined) {
-        if (childCap.restrictions.max_amount === undefined || 
-            childCap.restrictions.max_amount > parentCap.restrictions.max_amount) {
-          return { 
-            valid: false, 
-            error: `Cannot delegate max_amount > ${parentCap.restrictions.max_amount} for '${childCap.action}'` 
-          };
-        }
-      }
-
-      // rate_limit: child's must be <= parent's
-      if (parentCap.restrictions.rate_limit !== undefined) {
-        if (childCap.restrictions.rate_limit === undefined || 
-            childCap.restrictions.rate_limit > parentCap.restrictions.rate_limit) {
-          return { 
-            valid: false, 
-            error: `Cannot delegate rate_limit > ${parentCap.restrictions.rate_limit} for '${childCap.action}'` 
-          };
-        }
-      }
+    if (!matched) {
+      return {
+        valid: false,
+        error: firstError || `Cannot delegate capability '${childCap.action}'`,
+      };
     }
   }
-  
+
   return { valid: true };
 }
 
@@ -206,10 +281,11 @@ export async function createDelegation(
     }
 
     // Validate max_depth (will be overridden for sub-delegations below)
-    let maxDepth = Math.min(
-      options.max_depth ?? DEFAULT_MAX_DEPTH,
-      MAX_DELEGATION_DEPTH
-    );
+    const rawMaxDepth = options.max_depth ?? DEFAULT_MAX_DEPTH;
+    if (typeof rawMaxDepth !== 'number' || !Number.isFinite(rawMaxDepth) || rawMaxDepth < 1) {
+      return { success: false, error: 'max_depth must be a positive finite number' };
+    }
+    let maxDepth = Math.min(Math.floor(rawMaxDepth), MAX_DELEGATION_DEPTH);
 
     // Get grantor agent
     const grantorResult = await getTAPAgent(agents, options.grantor_id);
@@ -291,10 +367,11 @@ export async function createDelegation(
     }
 
     // Calculate expiration
-    const durationSeconds = Math.min(
-      options.duration_seconds ?? DEFAULT_DURATION,
-      MAX_DURATION
-    );
+    const rawDuration = options.duration_seconds ?? DEFAULT_DURATION;
+    if (typeof rawDuration !== 'number' || !Number.isFinite(rawDuration) || rawDuration <= 0) {
+      return { success: false, error: 'duration_seconds must be a positive finite number' };
+    }
+    const durationSeconds = Math.min(rawDuration, MAX_DURATION);
 
     // If sub-delegation, cannot outlive parent
     const now = Date.now();
@@ -458,7 +535,22 @@ export async function revokeDelegation(
   delegationId: string,
   reason?: string
 ): Promise<DelegationResult> {
+  return revokeDelegationInternal(sessions, delegationId, reason, new Set<string>(), 0);
+}
+
+async function revokeDelegationInternal(
+  sessions: KVNamespace,
+  delegationId: string,
+  reason: string | undefined,
+  visited: Set<string>,
+  depth: number
+): Promise<DelegationResult> {
   try {
+    if (visited.has(delegationId) || depth > MAX_DELEGATION_DEPTH + 1) {
+      return { success: true };
+    }
+    visited.add(delegationId);
+
     const result = await getDelegation(sessions, delegationId);
     if (!result.success || !result.delegation) {
       return { success: false, error: 'Delegation not found' };
@@ -485,7 +577,7 @@ export async function revokeDelegation(
 
     // Cascade: find and revoke sub-delegations
     // We search the grantee's outbound delegations for any that reference this as parent
-    await cascadeRevocation(sessions, delegationId, reason);
+    await cascadeRevocation(sessions, delegationId, reason, visited, depth);
 
     return { success: true, delegation };
 
@@ -496,13 +588,17 @@ export async function revokeDelegation(
 }
 
 /**
- * Recursively revoke all sub-delegations of a given delegation.
+ * Recursively revoke all sub-delegations of a given delegation (with cycle & depth guard).
  */
 async function cascadeRevocation(
   sessions: KVNamespace,
   parentDelegationId: string,
-  reason?: string
+  reason?: string,
+  visited: Set<string> = new Set<string>(),
+  depth: number = 0
 ): Promise<void> {
+  if (depth > MAX_DELEGATION_DEPTH + 1) return;
+
   // Get the parent delegation to find the grantee
   const parentResult = await getDelegation(sessions, parentDelegationId);
   if (!parentResult.success || !parentResult.delegation) return;
@@ -516,15 +612,23 @@ async function cascadeRevocation(
   const outIds = JSON.parse(outData) as string[];
 
   for (const childId of outIds) {
+    if (visited.has(childId)) continue;
+
     const childResult = await getDelegation(sessions, childId);
     if (!childResult.success || !childResult.delegation) continue;
-    
+
     const child = childResult.delegation;
-    
+
     // Only revoke if this child's parent is our delegation
     if (child.parent_delegation_id === parentDelegationId && !child.revoked) {
       // Revoke this child (which will cascade further)
-      await revokeDelegation(sessions, childId, reason || `Parent delegation ${parentDelegationId} revoked`);
+      await revokeDelegationInternal(
+        sessions,
+        childId,
+        reason || `Parent delegation ${parentDelegationId} revoked`,
+        visited,
+        depth + 1
+      );
     }
   }
 }
@@ -547,11 +651,20 @@ export async function verifyDelegationChain(
 ): Promise<DelegationVerifyResult> {
   try {
     const chain: Delegation[] = [];
+    const visited = new Set<string>();
     let currentId: string | undefined = delegationId;
     const now = Date.now();
 
-    // Walk up the chain
+    // Walk up the chain with cycle and max-depth guards
     while (currentId) {
+      if (visited.has(currentId)) {
+        return { valid: false, error: `Delegation cycle detected at ${currentId}` };
+      }
+      visited.add(currentId);
+      if (visited.size > MAX_DELEGATION_DEPTH + 1) {
+        return { valid: false, error: `Delegation chain exceeds maximum depth (${MAX_DELEGATION_DEPTH})` };
+      }
+
       const result = await getDelegation(sessions, currentId);
       if (!result.success || !result.delegation) {
         return { valid: false, error: `Delegation ${currentId} not found or expired` };
@@ -602,12 +715,34 @@ export async function verifyDelegationChain(
       return { valid: false, error: `Root delegation invalid: ${rootCheck.error}` };
     }
 
-    // Verify each subsequent link narrows from its parent
+    // Verify each subsequent link preserves chain continuity, app isolation,
+    // expiration monotonicity, and capability narrowing
     for (let i = 1; i < chain.length; i++) {
-      const parentCaps = chain[i - 1].capabilities;
-      const childCaps = chain[i].capabilities;
-      
-      const check = isCapabilitySubset(parentCaps, childCaps);
+      const parent = chain[i - 1];
+      const child = chain[i];
+
+      if (child.grantor_id !== parent.grantee_id) {
+        return {
+          valid: false,
+          error: `Chain link ${i} broken: grantor ${child.grantor_id} is not parent grantee ${parent.grantee_id}`,
+        };
+      }
+
+      if (child.app_id !== parent.app_id) {
+        return {
+          valid: false,
+          error: `Chain link ${i} invalid: app_id mismatch`,
+        };
+      }
+
+      if (child.expires_at > parent.expires_at) {
+        return {
+          valid: false,
+          error: `Chain link ${i} invalid: sub-delegation expires after parent delegation`,
+        };
+      }
+
+      const check = isCapabilitySubset(parent.capabilities, child.capabilities);
       if (!check.valid) {
         return { 
           valid: false, 

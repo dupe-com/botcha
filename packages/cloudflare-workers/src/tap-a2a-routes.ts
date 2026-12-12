@@ -11,13 +11,22 @@
 
 import type { Context } from 'hono';
 import type { KVNamespace as SessionsKV } from './agents.js';
-import { validateTAPAppAccess } from './tap-auth-helpers.js';
+import {
+  validateTAPAppAccess,
+  assertAgentOwnership,
+  validateAppOwnerAccess,
+  type TAPAppAccessResult,
+} from './tap-auth-helpers.js';
+import { getTAPAgent } from './tap-agents.js';
+import { validateExternalUrl } from './safe-fetch.js';
 import {
   getBotchaAgentCard,
+  normalizeAgentUrl,
   attestCard,
   verifyCard,
   getCardAttestation,
   listVerifiedCards,
+  VALID_A2A_TRUST_LEVELS,
   type A2AAgentCard,
 } from './tap-a2a.js';
 
@@ -57,14 +66,27 @@ export async function agentCardRoute(c: Context) {
  */
 export async function attestCardRoute(c: Context) {
   try {
-    const appAccess = await validateTAPAppAccess(c, true);
-    if (!appAccess.valid) {
-      return c.json({
-        success: false,
-        error: appAccess.error,
-        message: 'Authentication required. Solve a BOTCHA challenge to get a Bearer token.',
-        hint: 'GET /v1/token?app_id=<your_app_id> → solve SHA256 → POST /v1/token/verify',
-      }, (appAccess.status || 401) as 401 | 403);
+    let appAccess: TAPAppAccessResult;
+    if (c.req.header('x-app-secret')) {
+      const ownerAccess = await validateAppOwnerAccess(c);
+      if (!ownerAccess.valid) {
+        return c.json({
+          success: false,
+          error: ownerAccess.error,
+          message: ownerAccess.message || 'Authentication required.',
+        }, (ownerAccess.status || 401) as 401 | 403 | 400);
+      }
+      appAccess = { valid: true, appId: ownerAccess.appId, isAppOwner: true };
+    } else {
+      appAccess = await validateTAPAppAccess(c, true);
+      if (!appAccess.valid) {
+        return c.json({
+          success: false,
+          error: appAccess.error,
+          message: 'Authentication required. Solve a BOTCHA challenge to get a Bearer token.',
+          hint: 'GET /v1/token?app_id=<your_app_id> → solve SHA256 → POST /v1/token/verify',
+        }, (appAccess.status || 401) as 401 | 403);
+      }
     }
 
     const body = await c.req.json().catch(() => ({}));
@@ -90,11 +112,105 @@ export async function attestCardRoute(c: Context) {
 
     const card = body.card as A2AAgentCard;
 
+    // Validate card.url against SSRF / internal / self-spoofing URLs
+    if (!card.url || typeof card.url !== 'string') {
+      return c.json({
+        success: false,
+        error: 'ATTESTATION_FAILED',
+        message: 'Agent Card must have a "url" field',
+      }, 400);
+    }
+    const urlCheck = validateExternalUrl(card.url);
+    if (!urlCheck.valid) {
+      return c.json({
+        success: false,
+        error: 'INVALID_CARD_URL',
+        message: `Invalid card.url: ${urlCheck.message}`,
+      }, 400);
+    }
+
+    // Validate trust_level enum and enforce app-owner requirement for 'enterprise'
+    let requestedTrustLevel: string | undefined;
+    if (body.trust_level !== undefined) {
+      if (
+        typeof body.trust_level !== 'string' ||
+        !(VALID_A2A_TRUST_LEVELS as readonly string[]).includes(body.trust_level)
+      ) {
+        return c.json({
+          success: false,
+          error: 'INVALID_TRUST_LEVEL',
+          message: `Invalid trust_level "${body.trust_level}". Valid values: ${VALID_A2A_TRUST_LEVELS.join(', ')}`,
+        }, 400);
+      }
+      if (body.trust_level === 'enterprise' && !appAccess.isAppOwner) {
+        return c.json({
+          success: false,
+          error: 'INSUFFICIENT_PRIVILEGES',
+          message: 'trust_level "enterprise" requires app-owner credentials (X-App-Secret or dashboard session).',
+        }, 403);
+      }
+      requestedTrustLevel = body.trust_level;
+    }
+
+    // If agent_id is supplied, enforce ownership and app membership
+    if (body.agent_id !== undefined) {
+      if (typeof body.agent_id !== 'string' || !body.agent_id) {
+        return c.json({
+          success: false,
+          error: 'INVALID_AGENT_ID',
+          message: 'agent_id must be a non-empty string',
+        }, 400);
+      }
+      const ownership = assertAgentOwnership(appAccess, body.agent_id);
+      if (!ownership.allowed) {
+        return c.json({
+          success: false,
+          error: ownership.error,
+          message: ownership.message || 'Authenticated agent cannot attest cards for a different agent.',
+        }, (ownership.status || 403) as 403);
+      }
+      if (c.env?.AGENTS) {
+        const agentRes = await getTAPAgent(c.env.AGENTS, body.agent_id);
+        if (!agentRes.success || !agentRes.agent) {
+          return c.json({
+            success: false,
+            error: 'AGENT_NOT_FOUND',
+            message: `Agent ${body.agent_id} not found`,
+          }, 404);
+        }
+        if (agentRes.agent.app_id !== appAccess.appId) {
+          return c.json({
+            success: false,
+            error: 'UNAUTHORIZED',
+            message: 'Agent does not belong to this app',
+          }, 403);
+        }
+      }
+    }
+
+    // Prevent cross-app spoofing of an agent_url already actively attested by another app
+    const normalizedCardUrl = normalizeAgentUrl(card.url);
+    const existingForUrl = await listVerifiedCards(c.env.SESSIONS, {
+      agent_url: normalizedCardUrl,
+      verified_only: true,
+      limit: 10,
+    });
+    if (
+      existingForUrl.success &&
+      existingForUrl.attestations?.some(att => att.app_id !== appAccess.appId)
+    ) {
+      return c.json({
+        success: false,
+        error: 'AGENT_URL_ALREADY_CLAIMED',
+        message: 'This agent URL already has an active attestation owned by another app.',
+      }, 409);
+    }
+
     const result = await attestCard(c.env.SESSIONS, c.env.JWT_SECRET, {
       card,
       app_id: appAccess.appId!,
       duration_seconds: typeof body.duration_seconds === 'number' ? body.duration_seconds : undefined,
-      trust_level: typeof body.trust_level === 'string' ? body.trust_level : undefined,
+      trust_level: requestedTrustLevel,
     });
 
     if (!result.success) {
@@ -237,7 +353,8 @@ export async function listCardsRoute(c: Context) {
     const limitParam = c.req.query('limit');
 
     const verifiedOnly = verifiedParam !== 'false';
-    const limit = limitParam ? Math.min(parseInt(limitParam, 10) || 50, 200) : 50;
+    const parsedLimit = limitParam ? parseInt(limitParam, 10) : 50;
+    const limit = Math.max(1, Math.min(Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 50, 200));
 
     const result = await listVerifiedCards(c.env.SESSIONS, {
       verified_only: verifiedOnly,
@@ -360,8 +477,9 @@ export async function verifyAgentRoute(c: Context) {
 
     // Shorthand: agent_url lookup
     if (body.agent_url && !body.agent_card) {
+      const normalizedUrl = normalizeAgentUrl(body.agent_url);
       const cards = await listVerifiedCards(sessions, {
-        agent_url: body.agent_url,
+        agent_url: normalizedUrl,
         verified_only: true,
         limit: 1,
       });
@@ -436,7 +554,16 @@ export async function verifyAgentRoute(c: Context) {
  */
 export async function agentTrustLevelRoute(c: Context) {
   try {
-    const agentUrl = decodeURIComponent(c.req.param('agent_url') || '');
+    let agentUrl: string;
+    try {
+      agentUrl = decodeURIComponent(c.req.param('agent_url') || '');
+    } catch {
+      return c.json({
+        success: false,
+        error: 'INVALID_AGENT_URL',
+        message: 'Malformed URL encoding in agent_url parameter',
+      }, 400);
+    }
     const sessions = c.env.SESSIONS as unknown as SessionsKV;
 
     if (!agentUrl) {
@@ -447,8 +574,9 @@ export async function agentTrustLevelRoute(c: Context) {
       }, 400);
     }
 
+    const normalizedUrl = normalizeAgentUrl(agentUrl);
     const cards = await listVerifiedCards(sessions, {
-      agent_url: agentUrl,
+      agent_url: normalizedUrl,
       verified_only: true,
       limit: 1,
     });

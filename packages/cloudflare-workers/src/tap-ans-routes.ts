@@ -18,13 +18,14 @@
 
 import type { Context } from 'hono';
 import { extractBearerToken, verifyToken, getSigningPublicKeyJWK, type ES256SigningKeyJWK } from './auth.js';
-import { validateTAPAppAccess, TAP_ALLOWED_TOKEN_TYPES } from './tap-auth-helpers.js';
+import { validateTAPAppAccess, assertAgentOwnership, TAP_ALLOWED_TOKEN_TYPES } from './tap-auth-helpers.js';
 import {
   parseANSName,
   resolveANSName,
   verifyANSOwnership,
   issueANSBadge,
   saveANSRegistryEntry,
+  getANSRegistryEntry,
   listANSRegistry,
   generateANSNonce,
   consumeANSNonce,
@@ -135,12 +136,10 @@ export async function resolveANSNameRoute(c: Context) {
       }, 404);
     }
 
-    // Check if this ANS name is already BOTCHA-verified
+    // Check if this ANS name is already BOTCHA-verified (normalized lowercase lookup)
     const registryEntry = await (async () => {
       try {
-        const key = `ans_registry:${result.name!.domain}:${result.name!.label}`;
-        const raw = await c.env.AGENTS.get(key);
-        return raw ? JSON.parse(raw) as ANSRegistryEntry : null;
+        return await getANSRegistryEntry(c.env.AGENTS, result.name!.domain, result.name!.label);
       } catch {
         return null;
       }
@@ -205,6 +204,17 @@ export async function resolveANSNameRoute(c: Context) {
  */
 export async function getANSNonceRoute(c: Context) {
   try {
+    // Require authenticated app access so unauthenticated callers cannot overwrite
+    // pending verification nonces or spam KV writes.
+    const appAccess = await validateTAPAppAccess(c, true);
+    if (!appAccess.valid) {
+      return c.json({
+        success: false,
+        error: appAccess.error,
+        message: 'Authentication required to request an ANS verification nonce.',
+      }, (appAccess.status || 401) as 401 | 403);
+    }
+
     const pathParam = c.req.param('name');
     const queryParam = c.req.query('name');
     const rawName = sanitizeANSName(pathParam || queryParam || '');
@@ -273,34 +283,17 @@ export async function getANSNonceRoute(c: Context) {
 export async function verifyANSNameRoute(c: Context) {
   try {
     // Auth check FIRST — before any DNS work or body parsing
-    const authHeader = c.req.header('authorization');
-    const token = extractBearerToken(authHeader);
-    if (!token) {
+    const appAccess = await validateTAPAppAccess(c, true);
+    if (!appAccess.valid) {
       return c.json({
         success: false,
-        error: 'UNAUTHORIZED',
-        message: 'Bearer token required. Get a token via POST /v1/challenges/{id}/verify',
-      }, 401);
+        error: appAccess.error,
+        message: appAccess.status === 403
+          ? 'Token is missing app_id claim or app_id mismatch.'
+          : 'Bearer token required. Get a token via POST /v1/challenges/{id}/verify',
+      }, (appAccess.status || 401) as 401 | 403);
     }
-
-    const publicKey = getVerificationPublicKey(c.env);
-    // Accept both challenge-verified and agent-identity tokens
-    const tokenResult = await verifyToken(token, c.env.JWT_SECRET, c.env, { allowedTypes: TAP_ALLOWED_TOKEN_TYPES }, publicKey);
-    if (!tokenResult.valid) {
-      return c.json({
-        success: false,
-        error: 'INVALID_TOKEN',
-        message: 'Token is invalid or expired',
-      }, 401);
-    }
-    const tokenAppId = tokenResult.payload?.app_id;
-    if (!tokenAppId) {
-      return c.json({
-        success: false,
-        error: 'MISSING_APP_ID',
-        message: 'Token is missing app_id claim. Request a token scoped to your app.',
-      }, 403);
-    }
+    const tokenAppId = appAccess.appId!;
 
     const body = await c.req.json().catch(() => ({}));
 
@@ -365,9 +358,18 @@ export async function verifyANSNameRoute(c: Context) {
       trustLevel = 'key-validated';
     }
 
-    // Step 3: Validate linked agent_id if provided
+    // Step 3: Validate linked agent_id if provided (including agent ownership)
     let resolvedAgentId: string | undefined = agent_id;
     if (agent_id) {
+      const ownership = assertAgentOwnership(appAccess, agent_id);
+      if (!ownership.allowed) {
+        return c.json({
+          success: false,
+          error: ownership.error,
+          message: ownership.message || 'Authenticated agent cannot link a different agent_id.',
+        }, (ownership.status || 403) as 403);
+      }
+
       const agentResult = await getTAPAgent(c.env.AGENTS, agent_id);
       if (!agentResult.success) {
         return c.json({
@@ -382,6 +384,34 @@ export async function verifyANSNameRoute(c: Context) {
           error: 'APP_ID_MISMATCH',
           message: 'Agent belongs to a different app. You can only verify ANS names for agents in your own app.',
         }, 403);
+      }
+    }
+
+    // Step 3.5: Prevent registry hijack / trust-level downgrade of existing entries
+    const trustRank: Record<ANSRegistryEntry['trust_level'], number> = {
+      'domain-validated': 1,
+      'key-validated': 2,
+      'behavior-validated': 3,
+    };
+    const existingEntry = await getANSRegistryEntry(c.env.AGENTS, components.domain, components.label);
+    if (existingEntry && existingEntry.expires_at > Date.now()) {
+      if (trustRank[trustLevel] < trustRank[existingEntry.trust_level]) {
+        return c.json({
+          success: false,
+          error: 'REGISTRY_ENTRY_PROTECTED',
+          message: `Cannot overwrite existing "${existingEntry.trust_level}" ANS registry entry with lower-trust "${trustLevel}" verification. Provide a signed nonce proof.`,
+        }, 409);
+      }
+      if (
+        trustLevel === 'domain-validated' &&
+        existingEntry.app_id &&
+        existingEntry.app_id !== tokenAppId
+      ) {
+        return c.json({
+          success: false,
+          error: 'REGISTRY_ENTRY_CONFLICT',
+          message: 'ANS registry entry is already claimed by another app. Prove key ownership to update it.',
+        }, 409);
       }
     }
 
@@ -403,6 +433,7 @@ export async function verifyANSNameRoute(c: Context) {
       domain: components.domain,
       label: components.label,
       agent_id: resolvedAgentId,
+      app_id: tokenAppId,
       badge_id: badge.badge_id,
       trust_level: trustLevel,
       capabilities: record.cap,

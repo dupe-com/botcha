@@ -12,7 +12,8 @@
  */
 
 import type { Context } from 'hono';
-import { validateTAPAppAccess } from './tap-auth-helpers.js';
+import { validateAppSecret } from './apps.js';
+import { validateTAPAppAccess, type TAPAppAccessResult } from './tap-auth-helpers.js';
 import {
   getReputationScore,
   recordReputationEvent,
@@ -75,10 +76,12 @@ export async function getReputationRoute(c: Context) {
     );
 
     if (!result.success || !result.score) {
-      const status = result.error?.includes('not found') ? 404 : 500;
+      const status = result.error?.includes('not found') ? 404
+        : result.error?.includes('does not belong') ? 403
+        : 500;
       return c.json({
         success: false,
-        error: 'REPUTATION_LOOKUP_FAILED',
+        error: status === 403 ? 'UNAUTHORIZED' : 'REPUTATION_LOOKUP_FAILED',
         message: result.error
       }, status as any);
     }
@@ -123,13 +126,36 @@ export async function getReputationRoute(c: Context) {
  */
 export async function recordReputationEventRoute(c: Context) {
   try {
-    const appAccess = await validateTAPAppAccess(c, true);
-    if (!appAccess.valid) {
-      return c.json({
-        success: false,
-        error: appAccess.error,
-        message: 'Authentication required'
-      }, (appAccess.status || 401) as 401);
+    let appAccess: TAPAppAccessResult;
+    let isAppOwner = false;
+
+    const appSecretHeader = c.req.header('x-app-secret')?.trim();
+    const headerOrQueryAppId = c.req.query('app_id') || c.req.header('x-app-id');
+
+    if (appSecretHeader && headerOrQueryAppId && c.env?.APPS) {
+      const secretValid = await validateAppSecret(c.env.APPS, headerOrQueryAppId, appSecretHeader);
+      if (!secretValid) {
+        return c.json({
+          success: false,
+          error: 'UNAUTHORIZED',
+          message: 'Invalid app_secret'
+        }, 401);
+      }
+      appAccess = { valid: true, appId: headerOrQueryAppId, isAppOwner: true };
+      isAppOwner = true;
+    } else {
+      appAccess = await validateTAPAppAccess(c, true);
+      if (!appAccess.valid) {
+        return c.json({
+          success: false,
+          error: appAccess.error,
+          message: 'Authentication required'
+        }, (appAccess.status || 401) as 401);
+      }
+      isAppOwner = Boolean(appAccess.isAppOwner);
+      if (!isAppOwner && appSecretHeader && c.env?.APPS) {
+        isAppOwner = await validateAppSecret(c.env.APPS, appAccess.appId!, appSecretHeader);
+      }
     }
 
     const body = await c.req.json().catch(() => ({}));
@@ -186,6 +212,40 @@ export async function recordReputationEventRoute(c: Context) {
         message: `Action "${body.action}" does not belong to category "${body.category}". Valid actions for "${body.category}": ${validActionsForCategory.join(', ')}`,
         valid_actions: validActionsForCategory,
       }, 400);
+    }
+
+    // Enforce anti-gaming / anti-sabotage authorization for non-app-owner callers:
+    // - Agents cannot self-award positive reputation or endorsements
+    // - Negative/violation events and cross-agent scoring require app-owner credentials
+    // - An authenticated agent may only submit a peer endorsement_received where
+    //   source_agent_id === appAccess.agentId and target !== appAccess.agentId
+    if (!isAppOwner) {
+      if (appAccess.agentId) {
+        if (appAccess.agentId === body.agent_id) {
+          return c.json({
+            success: false,
+            error: 'SELF_SCORING_FORBIDDEN',
+            message: 'Agents cannot record reputation events for themselves. App-owner credentials required.',
+          }, 403);
+        }
+        const isValidPeerEndorsement =
+          body.category === 'endorsement' &&
+          body.action === 'endorsement_received' &&
+          body.source_agent_id === appAccess.agentId;
+        if (!isValidPeerEndorsement) {
+          return c.json({
+            success: false,
+            error: 'APP_OWNER_REQUIRED',
+            message: 'Recording violation, negative, or non-endorsement cross-agent reputation events requires app-owner credentials (X-App-Secret or dashboard session).',
+          }, 403);
+        }
+      } else {
+        return c.json({
+          success: false,
+          error: 'APP_OWNER_REQUIRED',
+          message: 'Recording reputation events requires app-owner credentials (X-App-Secret or dashboard session).',
+        }, 403);
+      }
     }
 
     const options: RecordEventOptions = {
@@ -281,7 +341,8 @@ export async function listReputationEventsRoute(c: Context) {
 
     const categoryParam = c.req.query('category');
     const limitParam = c.req.query('limit');
-    const limit = limitParam ? Math.min(parseInt(limitParam, 10) || 50, 100) : 50;
+    const parsedLimit = limitParam ? parseInt(limitParam, 10) : 50;
+    const limit = Math.max(1, Math.min(Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 50, 100));
 
     let category: ReputationEventCategory | undefined;
     if (categoryParam) {
@@ -352,20 +413,59 @@ export async function resetReputationRoute(c: Context) {
       }, 400);
     }
 
-    const appAccess = await validateTAPAppAccess(c, true);
-    if (!appAccess.valid) {
-      return c.json({
-        success: false,
-        error: appAccess.error,
-        message: 'Authentication required'
-      }, (appAccess.status || 401) as 401);
+    // Require app-owner credentials (X-App-Secret or dashboard-session JWT)
+    let resolvedAppId: string | undefined;
+    const appSecretHeader = c.req.header('x-app-secret')?.trim();
+    const headerOrQueryAppId = c.req.query('app_id') || c.req.header('x-app-id');
+
+    if (appSecretHeader) {
+      if (!headerOrQueryAppId) {
+        return c.json({
+          success: false,
+          error: 'MISSING_APP_ID',
+          message: 'app_id query param or X-App-Id header is required with X-App-Secret',
+        }, 400);
+      }
+      if (!c.env?.APPS) {
+        return c.json({
+          success: false,
+          error: 'UNAUTHORIZED',
+          message: 'App secret verification unavailable',
+        }, 401);
+      }
+      const secretValid = await validateAppSecret(c.env.APPS, headerOrQueryAppId, appSecretHeader);
+      if (!secretValid) {
+        return c.json({
+          success: false,
+          error: 'UNAUTHORIZED',
+          message: 'Invalid app_secret',
+        }, 401);
+      }
+      resolvedAppId = headerOrQueryAppId;
+    } else {
+      const appAccess = await validateTAPAppAccess(c, true);
+      if (!appAccess.valid) {
+        return c.json({
+          success: false,
+          error: appAccess.error,
+          message: 'Authentication required'
+        }, (appAccess.status || 401) as 401);
+      }
+      if (!appAccess.isAppOwner) {
+        return c.json({
+          success: false,
+          error: 'APP_OWNER_REQUIRED',
+          message: 'Resetting agent reputation requires app-owner credentials (dashboard session or X-App-Secret).',
+        }, 403);
+      }
+      resolvedAppId = appAccess.appId;
     }
 
     const result = await resetReputation(
       c.env.SESSIONS,
       c.env.AGENTS,
       agentId,
-      appAccess.appId!
+      resolvedAppId!
     );
 
     if (!result.success) {

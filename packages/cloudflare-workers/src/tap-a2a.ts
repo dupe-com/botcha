@@ -20,6 +20,31 @@
 
 import { SignJWT, jwtVerify } from 'jose';
 import type { KVNamespace } from './agents.js';
+import { validateExternalUrl } from './safe-fetch.js';
+
+export const VALID_A2A_TRUST_LEVELS = ['basic', 'verified', 'enterprise'] as const;
+export type A2ATrustLevel = (typeof VALID_A2A_TRUST_LEVELS)[number];
+
+/**
+ * Normalize an agent URL for consistent registry indexing and lookup.
+ * Canonicalizes scheme/host casing, default ports (e.g. :443), and trailing slashes
+ * so `https://legit.example.com` and `https://LEGIT.example.com/` map to the same key.
+ */
+export function normalizeAgentUrl(url: string): string {
+  const trimmed = url.trim();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.pathname === '/' && !parsed.search && !parsed.hash) {
+      return parsed.origin;
+    }
+    if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+    }
+    return parsed.toString();
+  } catch {
+    return trimmed.toLowerCase().replace(/\/+$/, '');
+  }
+}
 
 // ============ A2A TYPES ============
 
@@ -331,18 +356,25 @@ export async function attestCard(
       return { success: false, error: 'Agent Card must have a "url" field' };
     }
 
-    // Validate URL format
-    try {
-      new URL(card.url);
-    } catch {
-      return { success: false, error: `Invalid "url" field: ${card.url}` };
+    // Validate URL format & reject private/internal/non-HTTPS/self-spoofing URLs
+    const urlCheck = validateExternalUrl(card.url);
+    if (!urlCheck.valid) {
+      return { success: false, error: `Invalid "url" field: ${urlCheck.message}` };
     }
 
     const trustLevel = options.trust_level || 'verified';
-    const durationSeconds = Math.min(
-      options.duration_seconds ?? DEFAULT_DURATION,
-      MAX_DURATION
-    );
+    if (!(VALID_A2A_TRUST_LEVELS as readonly string[]).includes(trustLevel)) {
+      return {
+        success: false,
+        error: `Invalid trust_level "${trustLevel}". Valid: ${VALID_A2A_TRUST_LEVELS.join(', ')}`,
+      };
+    }
+
+    const rawDuration = options.duration_seconds ?? DEFAULT_DURATION;
+    if (typeof rawDuration !== 'number' || !Number.isFinite(rawDuration) || rawDuration <= 0) {
+      return { success: false, error: 'Invalid duration_seconds: must be a positive finite number' };
+    }
+    const durationSeconds = Math.min(rawDuration, MAX_DURATION);
 
     const now = Date.now();
     const expiresAt = now + durationSeconds * 1000;
@@ -584,19 +616,24 @@ export async function listVerifiedCards(
 ): Promise<{ success: boolean; attestations?: A2AAttestation[]; error?: string }> {
   try {
     const verifiedOnly = opts.verified_only !== false;
-    const limit = Math.min(opts.limit || 50, 200);
+    const rawLimit = opts.limit ?? 50;
+    const limit = Math.max(1, Math.min(Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 50, 200));
+    const now = Date.now();
 
-    // If filtering by agent_url, use the per-agent index
+    // If filtering by agent_url, use the per-agent index (newest first)
     if (opts.agent_url) {
-      const indexData = await sessions.get(`a2a_registry:${encodeURIComponent(opts.agent_url)}`, 'text');
+      const normalizedUrl = normalizeAgentUrl(opts.agent_url);
+      const indexData = await sessions.get(`a2a_registry:${encodeURIComponent(normalizedUrl)}`, 'text');
       const ids: string[] = indexData ? JSON.parse(indexData) : [];
 
       const results: A2AAttestation[] = [];
-      for (const id of ids.slice(-limit)) {
+      for (const id of ids.slice().reverse()) {
+        if (results.length >= limit) break;
         const result = await getCardAttestation(sessions, id);
         if (result.success && result.attestation) {
-          if (!verifiedOnly || !result.attestation.revoked) {
-            results.push(result.attestation);
+          const att = result.attestation;
+          if (!verifiedOnly || (!att.revoked && now <= att.expires_at)) {
+            results.push(att);
           }
         }
       }
@@ -608,13 +645,14 @@ export async function listVerifiedCards(
     const globalIds: string[] = globalIndexData ? JSON.parse(globalIndexData) : [];
 
     const results: A2AAttestation[] = [];
-    // Take the most recent `limit` entries
-    for (const id of globalIds.slice(-limit).reverse()) {
+    // Take the most recent `limit` active entries
+    for (const id of globalIds.slice().reverse()) {
       if (results.length >= limit) break;
       const result = await getCardAttestation(sessions, id);
       if (result.success && result.attestation) {
-        if (!verifiedOnly || !result.attestation.revoked) {
-          results.push(result.attestation);
+        const att = result.attestation;
+        if (!verifiedOnly || (!att.revoked && now <= att.expires_at)) {
+          results.push(att);
         }
       }
     }
@@ -635,8 +673,9 @@ async function updateCardRegistryIndex(
   operation: 'add' | 'remove'
 ): Promise<void> {
   try {
-    // Per-agent index
-    const agentKey = `a2a_registry:${encodeURIComponent(agentUrl)}`;
+    // Per-agent index (normalized URL key)
+    const normalizedUrl = normalizeAgentUrl(agentUrl);
+    const agentKey = `a2a_registry:${encodeURIComponent(normalizedUrl)}`;
     const agentData = await sessions.get(agentKey, 'text');
     let agentIds: string[] = agentData ? JSON.parse(agentData) : [];
 
@@ -671,6 +710,7 @@ async function updateCardRegistryIndex(
 
 export default {
   getBotchaAgentCard,
+  normalizeAgentUrl,
   canonicalizeCard,
   hashCard,
   attestCard,

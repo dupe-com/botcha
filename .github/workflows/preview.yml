@@ -19,28 +19,114 @@ concurrency:
 jobs:
   deploy-preview:
     name: Deploy Preview (PR #${{ github.event.pull_request.number }})
+    # Never run preview deploys with repository secrets on untrusted fork PRs
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Configure and validate preview KV namespaces
+        id: preview_kv
+        env:
+          PREVIEW_KV_CHALLENGES_ID: ${{ vars.PREVIEW_KV_CHALLENGES_ID }}
+          PREVIEW_KV_RATE_LIMITS_ID: ${{ vars.PREVIEW_KV_RATE_LIMITS_ID }}
+          PREVIEW_KV_APPS_ID: ${{ vars.PREVIEW_KV_APPS_ID }}
+          PREVIEW_KV_AGENTS_ID: ${{ vars.PREVIEW_KV_AGENTS_ID }}
+          PREVIEW_KV_SESSIONS_ID: ${{ vars.PREVIEW_KV_SESSIONS_ID }}
+          PREVIEW_KV_NONCES_ID: ${{ vars.PREVIEW_KV_NONCES_ID }}
+          PREVIEW_KV_INVOICES_ID: ${{ vars.PREVIEW_KV_INVOICES_ID }}
+        run: |
+          node - << 'EOF'
+          const fs = require('node:fs');
+
+          const wranglerPath = 'packages/cloudflare-workers/wrangler.toml';
+          let content = fs.readFileSync(wranglerPath, 'utf8');
+
+          const previewStart = content.indexOf('[env.preview]');
+          if (previewStart === -1) {
+            console.error('::error::[env.preview] section not found in wrangler.toml');
+            process.exit(1);
+          }
+
+          const prodSection = content.slice(0, previewStart);
+          let previewSection = content.slice(previewStart);
+
+          // Collect all production KV namespace IDs so we can guarantee isolation
+          const prodKvIds = new Set();
+          for (const m of prodSection.matchAll(/\[\[kv_namespaces\]\][\s\S]*?id\s*=\s*"([^"]+)"/g)) {
+            prodKvIds.add(m[1].toLowerCase());
+          }
+
+          // Substitute placeholder preview KV IDs from repository variables when provided
+          const kvMappings = [
+            ['REPLACE_WITH_PREVIEW_CHALLENGES_KV_ID', process.env.PREVIEW_KV_CHALLENGES_ID],
+            ['REPLACE_WITH_PREVIEW_RATE_LIMITS_KV_ID', process.env.PREVIEW_KV_RATE_LIMITS_ID],
+            ['REPLACE_WITH_PREVIEW_APPS_KV_ID', process.env.PREVIEW_KV_APPS_ID],
+            ['REPLACE_WITH_PREVIEW_AGENTS_KV_ID', process.env.PREVIEW_KV_AGENTS_ID],
+            ['REPLACE_WITH_PREVIEW_SESSIONS_KV_ID', process.env.PREVIEW_KV_SESSIONS_ID],
+            ['REPLACE_WITH_PREVIEW_NONCES_KV_ID', process.env.PREVIEW_KV_NONCES_ID],
+            ['REPLACE_WITH_PREVIEW_INVOICES_KV_ID', process.env.PREVIEW_KV_INVOICES_ID],
+          ];
+
+          for (const [placeholder, value] of kvMappings) {
+            if (value && value.trim()) {
+              const trimmed = value.trim().toLowerCase();
+              if (!/^[a-f0-9]{32}$/i.test(trimmed)) {
+                console.error(`::error::Invalid KV namespace ID format for ${placeholder}`);
+                process.exit(1);
+              }
+              previewSection = previewSection.replaceAll(placeholder, trimmed);
+            }
+          }
+
+          // Hard-fail if any [env.preview] KV binding points to a production KV namespace
+          for (const m of previewSection.matchAll(/\[\[env\.preview\.kv_namespaces\]\][\s\S]*?id\s*=\s*"([^"]+)"/g)) {
+            if (prodKvIds.has(m[1].toLowerCase())) {
+              console.error(`::error::Refusing preview deploy: [env.preview] KV ID ${m[1]} matches a production KV namespace.`);
+              process.exit(1);
+            }
+          }
+
+          const missingPlaceholders = kvMappings
+            .map(([placeholder]) => placeholder)
+            .filter((placeholder) => previewSection.includes(placeholder));
+
+          if (missingPlaceholders.length > 0) {
+            console.log(
+              '::warning::Preview deploy skipped: isolated preview KV namespace IDs are not configured. ' +
+              'Set GitHub repository variables PREVIEW_KV_{CHALLENGES,RATE_LIMITS,APPS,AGENTS,SESSIONS,NONCES,INVOICES}_ID.'
+            );
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'configured=false\n');
+            process.exit(0);
+          }
+
+          fs.writeFileSync(wranglerPath, prodSection + previewSection, 'utf8');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'configured=true\n');
+          console.log('Validated isolated preview KV namespaces.');
+          EOF
+
       - name: Setup Bun
+        if: steps.preview_kv.outputs.configured == 'true'
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
 
       - name: Install dependencies
+        if: steps.preview_kv.outputs.configured == 'true'
         run: |
           cd packages/cloudflare-workers
           bun install
 
       - name: Build TypeScript
+        if: steps.preview_kv.outputs.configured == 'true'
         run: |
           cd packages/cloudflare-workers
           bun run build
 
       - name: Deploy preview worker
+        if: steps.preview_kv.outputs.configured == 'true'
         id: deploy
         uses: cloudflare/wrangler-action@v3
         with:
@@ -51,9 +137,10 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
 
       - name: Sync preview auth secrets
+        if: steps.preview_kv.outputs.configured == 'true'
         run: |
           cd packages/cloudflare-workers
-          WORKER_NAME="botcha-pr-${{ github.event.pull_request.number }}"
+          WORKER_NAME="botcha-pr-${PR_NUMBER}"
 
           if [ -z "$PREVIEW_JWT_SECRET" ]; then
             echo "PREVIEW_JWT_SECRET is not set; skipping preview secret sync."
@@ -68,30 +155,37 @@ jobs:
             echo "PREVIEW_JWT_SIGNING_KEY is not set; skipping JWT_SIGNING_KEY sync."
           fi
         env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           PREVIEW_JWT_SECRET: ${{ secrets.PREVIEW_JWT_SECRET }}
           PREVIEW_JWT_SIGNING_KEY: ${{ secrets.PREVIEW_JWT_SIGNING_KEY }}
 
       - name: Extract preview URL
+        if: steps.preview_kv.outputs.configured == 'true'
         id: url
+        env:
+          DEPLOY_OUTPUT: ${{ steps.deploy.outputs.command-output }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           # wrangler prints the workers.dev URL in deploy output; capture it
-          OUTPUT="${{ steps.deploy.outputs.command-output }}"
-          URL=$(echo "$OUTPUT" | grep -oE 'https://botcha-pr-[0-9]+\.[a-z0-9-]+\.workers\.dev' | head -1)
+          URL=$(printf '%s' "$DEPLOY_OUTPUT" | grep -oE 'https://botcha-pr-[0-9]+\.[a-z0-9-]+\.workers\.dev' | head -1 || true)
           if [ -z "$URL" ]; then
             # Fallback: construct from known account subdomain if wrangler output not captured
-            URL="https://botcha-pr-${{ github.event.pull_request.number }}.botchaai.workers.dev"
+            URL="https://botcha-pr-${PR_NUMBER}.botchaai.workers.dev"
           fi
-          echo "url=$URL" >> $GITHUB_OUTPUT
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
 
       - name: Post preview comment
+        if: steps.preview_kv.outputs.configured == 'true'
         uses: actions/github-script@v7
+        env:
+          PREVIEW_URL: ${{ steps.url.outputs.url }}
         with:
           script: |
             const prNum = context.payload.pull_request.number;
             const sha = context.payload.pull_request.head.sha.substring(0, 7);
-            const url = '${{ steps.url.outputs.url }}';
+            const url = process.env.PREVIEW_URL;
             const branch = context.payload.pull_request.head.ref;
 
             const body = [
@@ -109,14 +203,14 @@ jobs:
               `curl "$BASE/health"`,
               ``,
               `# Challenge flow`,
-              `APP_ID=app_c4e8aade83ce32f0`,
+              `APP_ID=app_preview_internal`,
               `curl "$BASE/v1/challenge?app_id=$APP_ID"`,
               ``,
               `# New endpoints on this PR (check EPIC.md for specifics)`,
               `curl "$BASE/v1/" | jq .`,
               `\`\`\``,
               ``,
-              `> ⚠️ Preview uses production KV — test data is real. Clean up test agents/apps when done.`,
+              `> 🔒 Preview uses isolated preview KV namespaces — production data is not affected.`,
               ``,
               `---`,
               `*Auto-deployed by [preview.yml](https://github.com/${context.repo.owner}/${context.repo.repo}/blob/main/.github/workflows/preview.yml) · [View logs](https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})*`

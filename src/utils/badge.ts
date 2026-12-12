@@ -1,9 +1,41 @@
 import crypto from 'crypto';
 
-// Badge signing secret - in production, use BADGE_SECRET env var
-const BADGE_SECRET = process.env.BADGE_SECRET || 'botcha-badge-secret-2026';
+// Badge signing secret - in production, BADGE_SECRET env var MUST be set
+let ephemeralSecret: string | null = null;
+let warnedAboutMissingSecret = false;
 
-export type BadgeMethod = 'speed-challenge' | 'landing-challenge' | 'standard-challenge' | 'web-bot-auth' | 'reasoning-challenge' | 'hybrid-challenge';
+function getBadgeSecret(): string {
+  const envSecret = process.env.BADGE_SECRET;
+  if (envSecret) {
+    return envSecret;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('BADGE_SECRET environment variable must be set in production');
+  }
+  if (!ephemeralSecret) {
+    ephemeralSecret = crypto.randomBytes(32).toString('hex');
+  }
+  if (!warnedAboutMissingSecret && process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
+    warnedAboutMissingSecret = true;
+    console.warn(
+      '[BOTCHA] WARNING: BADGE_SECRET is not set. Using an ephemeral random secret for this process. Set BADGE_SECRET in production.'
+    );
+  }
+  return ephemeralSecret;
+}
+
+export const VALID_BADGE_METHODS = [
+  'speed-challenge',
+  'landing-challenge',
+  'standard-challenge',
+  'web-bot-auth',
+  'reasoning-challenge',
+  'hybrid-challenge',
+] as const;
+
+export type BadgeMethod = (typeof VALID_BADGE_METHODS)[number];
+
+const VALID_BADGE_METHOD_SET = new Set<string>(VALID_BADGE_METHODS);
 
 export interface BadgePayload {
   method: BadgeMethod;
@@ -39,7 +71,7 @@ export function generateBadge(payload: BadgePayload): string {
   const dataBase64 = Buffer.from(data).toString('base64url');
 
   const signature = crypto
-    .createHmac('sha256', BADGE_SECRET)
+    .createHmac('sha256', getBadgeSecret())
     .update(dataBase64)
     .digest('base64url');
 
@@ -51,27 +83,55 @@ export function generateBadge(payload: BadgePayload): string {
  */
 export function verifyBadge(token: string): BadgePayload | null {
   try {
+    if (typeof token !== 'string') return null;
     const parts = token.split('.');
     if (parts.length !== 2) return null;
 
     const [dataBase64, signature] = parts;
+    if (!dataBase64 || !signature) return null;
 
-    // Verify signature
+    // Verify signature using constant-time comparison
     const expectedSignature = crypto
-      .createHmac('sha256', BADGE_SECRET)
+      .createHmac('sha256', getBadgeSecret())
       .update(dataBase64)
       .digest('base64url');
 
-    if (signature !== expectedSignature) return null;
+    const sigBuf = Buffer.from(signature, 'utf8');
+    const expectedBuf = Buffer.from(expectedSignature, 'utf8');
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+      return null;
+    }
 
     // Decode payload
     const data = Buffer.from(dataBase64, 'base64url').toString('utf-8');
-    const payload = JSON.parse(data) as BadgePayload;
+    const payload = JSON.parse(data) as Partial<BadgePayload>;
 
-    // Validate payload structure
-    if (!payload.method || !payload.verifiedAt) return null;
+    // Validate payload structure and types
+    if (!payload || typeof payload !== 'object') return null;
+    if (typeof payload.method !== 'string' || !VALID_BADGE_METHOD_SET.has(payload.method)) {
+      return null;
+    }
+    if (
+      typeof payload.verifiedAt !== 'number' ||
+      !Number.isFinite(payload.verifiedAt) ||
+      payload.verifiedAt <= 0
+    ) {
+      return null;
+    }
+    if (
+      payload.solveTimeMs !== undefined &&
+      (typeof payload.solveTimeMs !== 'number' ||
+        !Number.isFinite(payload.solveTimeMs) ||
+        payload.solveTimeMs < 0)
+    ) {
+      return null;
+    }
 
-    return payload;
+    return {
+      method: payload.method as BadgeMethod,
+      verifiedAt: payload.verifiedAt,
+      ...(payload.solveTimeMs !== undefined ? { solveTimeMs: payload.solveTimeMs } : {}),
+    };
   } catch {
     return null;
   }

@@ -4,7 +4,7 @@
  * Example: botcha curl https://api.example.com/protected -X POST -d '{"query":"test"}'
  * Automatically acquires a BOTCHA token and injects the Authorization header.
  */
-import { execSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { BotchaClient } from '@dupecom/botcha/client';
 import { Output } from '../lib/output.js';
 import { loadConfig, resolve } from '../lib/config.js';
@@ -48,7 +48,7 @@ export async function curlCommand(
       output.success(`Token acquired in ${solveTime}ms`);
     }
 
-    // Step 2: Build curl command
+    // Step 2: Build curl arguments (passed directly to curl without a shell)
     // The Authorization header is injected; user can still add their own headers
     const curlArgs: string[] = [
       '-H', `Authorization: Bearer ${token}`,
@@ -56,33 +56,47 @@ export async function curlCommand(
       targetUrl,
     ];
 
-    // Build the full command string with proper escaping
-    const curlCmd = ['curl', ...curlArgs.map(shellEscape)].join(' ');
-
     if (options.verbose) {
-      output.debug(`Running: ${curlCmd}`);
+      const displayArgs: string[] = [
+        '-H', `Authorization: Bearer ${redactToken(token)}`,
+        ...passthroughArgs,
+        targetUrl,
+      ];
+      const displayCmd = ['curl', ...displayArgs.map(formatArgForDisplay)].join(' ');
+      output.debug(`Running: ${displayCmd}`);
       console.log(); // blank line before curl output
     }
 
-    // Step 3: Execute curl, inheriting stdio for streaming output
-    execSync(curlCmd, { stdio: 'inherit' });
+    // Step 3: Execute curl directly without invoking a shell, inheriting stdio for streaming output
+    const result = spawnSync('curl', curlArgs, { stdio: 'inherit' });
+    if (result.error) {
+      throw result.error;
+    }
+    if (result.status !== null && result.status !== 0) {
+      process.exit(result.status);
+    }
+    if (result.signal) {
+      process.exit(1);
+    }
 
   } catch (error) {
-    // execSync throws if curl exits non-zero — that's fine, exit code propagates
-    if (error && typeof error === 'object' && 'status' in error) {
-      process.exit((error as any).status ?? 1);
-    }
     output.error(`Failed: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
   }
 }
 
-/** Escape a single argument for shell use */
-function shellEscape(arg: string): string {
-  // If the arg is safe, return as-is
+/** Redact a Bearer token for safe verbose display */
+function redactToken(token: string): string {
+  if (token.length <= 8) {
+    return '<redacted>';
+  }
+  return `${token.slice(0, 6)}...<redacted>`;
+}
+
+/** Format a single argument for verbose display only (never passed to a shell) */
+function formatArgForDisplay(arg: string): string {
   if (/^[a-zA-Z0-9_\-=:/.@,+%]+$/.test(arg)) {
     return arg;
   }
-  // Otherwise wrap in single quotes, escaping any embedded single quotes
   return `'${arg.replace(/'/g, "'\\''")}'`;
 }

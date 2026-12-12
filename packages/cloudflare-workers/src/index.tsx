@@ -8,6 +8,7 @@
 
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
+import { getCookie } from 'hono/cookie';
 import type { Context } from 'hono';
 import {
   generateSpeedChallenge,
@@ -171,8 +172,62 @@ type Variables = {
 
 const app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // ============ MIDDLEWARE ============
-app.use('*', cors());
+// Scope CORS to public/token-authenticated APIs — never wildcard CORS on cookie-authenticated HTML routes
+const apiCors = cors();
+app.use('/v1/*', apiCors);
+app.use('/api/*', apiCors);
+app.use('/.well-known/*', apiCors);
+app.use('/mcp', apiCors);
+app.use('/agent-only', apiCors);
+app.use('/agent-only/*', apiCors);
+app.use('/badge/*', apiCors);
+
+// Global security headers + BOTCHA discovery headers (registered BEFORE all routes)
+app.use('*', async (c, next) => {
+  await next();
+  c.header('X-Content-Type-Options', 'nosniff');
+  c.header('X-Frame-Options', 'DENY');
+  c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+  c.header('X-Botcha-Version', c.env.BOTCHA_VERSION || '0.21.0');
+  c.header('X-Botcha-Enabled', 'true');
+  c.header('X-Botcha-Methods', 'speed-challenge,reasoning-challenge,hybrid-challenge,standard-challenge,jwt-token');
+  c.header('X-Botcha-Docs', 'https://botcha.ai/openapi.json');
+  c.header('X-Botcha-Runtime', 'cloudflare-workers');
+  const contentType = c.res.headers.get('content-type') || '';
+  if (contentType.includes('text/html') && !c.res.headers.get('content-security-policy')) {
+    c.header(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    );
+  }
+});
+
+// App Gate middleware for all /v1/* routes (mounted BEFORE streamRoutes so /v1/challenge/stream* is gated)
+app.use('/v1/*', async (c, next) => {
+  const path = new URL(c.req.url).pathname;
+
+  // Allow open paths through without app_id
+  if (shouldBypassAppGate(path, c.req.method)) {
+    return next();
+  }
+
+  // Also allow GET /v1/apps/:id (app info lookup)
+  if (/^\/v1\/apps\/[^/]+$/.test(path) && c.req.method === 'GET') {
+    return next();
+  }
+
+  return requireAppId(c, next);
+});
 
 // ============ MOUNT ROUTES ============
 app.route('/', streamRoutes);
@@ -192,32 +247,6 @@ app.get('/account', requireDashboardAuth, async (c) => {
     return handleAccountJson(c as any);
   }
   return handleAccountPage(c as any);
-});
-
-// BOTCHA discovery headers
-app.use('*', async (c, next) => {
-  await next();
-  c.header('X-Botcha-Version', c.env.BOTCHA_VERSION || '0.21.0');
-  c.header('X-Botcha-Enabled', 'true');
-  c.header('X-Botcha-Methods', 'speed-challenge,reasoning-challenge,hybrid-challenge,standard-challenge,jwt-token');
-  c.header('X-Botcha-Docs', 'https://botcha.ai/openapi.json');
-  c.header('X-Botcha-Runtime', 'cloudflare-workers');
-});
-
-app.use('/v1/*', async (c, next) => {
-  const path = new URL(c.req.url).pathname;
-
-  // Allow open paths through without app_id
-  if (shouldBypassAppGate(path, c.req.method)) {
-    return next();
-  }
-
-  // Also allow GET /v1/apps/:id (app info lookup)
-  if (/^\/v1\/apps\/[^/]+$/.test(path) && c.req.method === 'GET') {
-    return next();
-  }
-
-  return requireAppId(c, next);
 });
 
 // Rate limiting middleware for challenge generation (app-scoped when app_id present)
@@ -251,7 +280,8 @@ async function rateLimitMiddleware(c: Context<{ Bindings: Bindings; Variables: V
       c.env.ANALYTICS,
       c.req.path,
       c.req.raw,
-      clientIP
+      clientIP,
+      authenticatedAppId
     );
     
     return c.json({
@@ -316,12 +346,12 @@ async function requireAppId(c: Context<{ Bindings: Bindings; Variables: Variable
     }
   }
 
-  // Try JWT claim if Bearer token present.
-  // Accepts both botcha-verified (fresh challenge) and botcha-agent-identity
-  // (OAuth re-identification) tokens so agents can omit X-App-ID.
+  // Try JWT claim if Bearer token or botcha_session cookie is present.
+  // Accepts both botcha-verified (fresh challenge / dashboard session) and botcha-agent-identity
+  // (OAuth re-identification) tokens so agents and dashboard sessions can omit X-App-ID.
   let jwtAppId: string | undefined;
   const authHeader = c.req.header('authorization');
-  const token = extractBearerToken(authHeader);
+  const token = extractBearerToken(authHeader) || getCookie(c, 'botcha_session');
   if (token) {
     try {
       const publicKey = getPublicKey(c.env);
@@ -336,9 +366,23 @@ async function requireAppId(c: Context<{ Bindings: Bindings; Variables: Variable
     }
   }
 
-  const appId = queryAppId || headerAppId || bodyAppId || jwtAppId;
+  // 2. Cross-check ALL supplied non-empty app_id sources for consistency
+  //    Prevents bypassing email_verified by mixing ?app_id=<verified> with X-App-Id/body.app_id=<unverified>
+  const suppliedAppIds = [jwtAppId, queryAppId, headerAppId, bodyAppId].filter(
+    (v): v is string => typeof v === 'string' && v.length > 0
+  );
+  if (new Set(suppliedAppIds).size > 1) {
+    return c.json({
+      success: false,
+      error: 'APP_ID_MISMATCH',
+      message: 'Conflicting app_id values provided across token, query, header, and body.',
+    }, 403);
+  }
 
-  // 2. No app_id at all → 401 with registration instructions
+  // Prefer jwtAppId so email_verified is ALWAYS checked against the authenticated token's app_id
+  const appId = jwtAppId || queryAppId || headerAppId || bodyAppId;
+
+  // 3. No app_id at all → 401 with registration instructions
   if (!appId) {
     return c.json({
       success: false,
@@ -353,7 +397,7 @@ async function requireAppId(c: Context<{ Bindings: Bindings; Variables: Variable
     }, 401);
   }
 
-  // 3. Validate app exists and email is verified
+  // 4. Validate app exists and email is verified
   try {
     const app = await getApp(c.env.APPS, appId);
     if (!app) {
@@ -376,15 +420,6 @@ async function requireAppId(c: Context<{ Bindings: Bindings; Variables: Variable
   } catch (error) {
     // Fail-open on KV errors — log warning and proceed
     console.warn(`requireAppId: KV lookup failed for ${appId}, proceeding (fail-open):`, error);
-  }
-
-  // 4. Cross-check: if both query and JWT have app_id, they must match
-  if (queryAppId && jwtAppId && queryAppId !== jwtAppId) {
-    return c.json({
-      success: false,
-      error: 'APP_ID_MISMATCH',
-      message: `Query app_id '${queryAppId}' does not match token app_id '${jwtAppId}'.`,
-    }, 400);
   }
 
   await next();
@@ -1102,7 +1137,8 @@ app.get('/v1/challenges', rateLimitMiddleware, async (c) => {
       '/v1/challenges',
       c.req.raw,
       clientIP,
-      responseTime
+      responseTime,
+      app_id
     );
     
     const warning = challenge.rttInfo 
@@ -1153,7 +1189,8 @@ app.get('/v1/challenges', rateLimitMiddleware, async (c) => {
       '/v1/challenges',
       c.req.raw,
       clientIP,
-      responseTime
+      responseTime,
+      app_id
     );
     
     const response: any = {
@@ -1192,7 +1229,8 @@ app.get('/v1/challenges', rateLimitMiddleware, async (c) => {
       '/v1/challenges',
       c.req.raw,
       clientIP,
-      responseTime
+      responseTime,
+      app_id
     );
     
     return c.json({
@@ -1248,7 +1286,8 @@ app.post('/v1/challenges/:id/verify', async (c) => {
       result.totalTimeMs,
       result.reason,
       c.req.raw,
-      clientIP
+      clientIP,
+      result.app_id || body.app_id || c.req.query('app_id')
     );
 
     if (result.valid) {
@@ -1285,7 +1324,8 @@ app.post('/v1/challenges/:id/verify', async (c) => {
 
       // Webhook: token.created
       if (challengeAppId) {
-        const webhookCtx = c.executionCtx;
+        let webhookCtx: ExecutionContext | undefined;
+        try { webhookCtx = c.executionCtx; } catch {}
         if (webhookCtx?.waitUntil) {
           webhookCtx.waitUntil(triggerWebhook(
             c.env.AGENTS as unknown as WebhookKVNamespace,
@@ -1352,7 +1392,8 @@ app.post('/v1/challenges/:id/verify', async (c) => {
       result.solveTimeMs,
       result.reason,
       c.req.raw,
-      clientIP
+      clientIP,
+      result.app_id || body.app_id || c.req.query('app_id')
     );
     
     return c.json({
@@ -1380,7 +1421,8 @@ app.post('/v1/challenges/:id/verify', async (c) => {
     result.solveTimeMs,
     result.reason,
     c.req.raw,
-    clientIP
+    clientIP,
+    body.app_id || c.req.query('app_id')
   );
   
   return c.json({
@@ -1519,7 +1561,8 @@ app.post('/v1/token/verify', async (c) => {
 
   // Webhook: token.created
   if (challengeAppId) {
-    const webhookCtx = c.executionCtx;
+    let webhookCtx: ExecutionContext | undefined;
+    try { webhookCtx = c.executionCtx; } catch {}
     if (webhookCtx?.waitUntil) {
       webhookCtx.waitUntil(triggerWebhook(
         c.env.AGENTS as unknown as WebhookKVNamespace,
@@ -1606,12 +1649,21 @@ app.post('/v1/token/refresh', async (c) => {
   });
 });
 
-// Revoke a token (access or refresh)
+// Revoke a token (access or refresh) — cryptographically verifies signature before revoking or firing webhooks
+const REVOCABLE_TOKEN_TYPES = [
+  'botcha-verified',
+  'botcha-refresh',
+  'botcha-agent-identity',
+  'botcha-attestation',
+  'botcha-ans-badge',
+  'botcha-vc',
+];
+
 app.post('/v1/token/revoke', async (c) => {
-  const body = await c.req.json<{ token?: string }>();
+  const body = await c.req.json<{ token?: string }>().catch(() => ({} as { token?: string }));
   const { token } = body;
 
-  if (!token) {
+  if (!token || typeof token !== 'string') {
     return c.json({
       success: false,
       error: 'Missing token',
@@ -1619,40 +1671,48 @@ app.post('/v1/token/revoke', async (c) => {
     }, 400);
   }
 
-  // Decode JWT to extract JTI (without full verification since we're revoking anyway)
+  const publicKey = getPublicKey(c.env);
+  const verification = await verifyToken(
+    token,
+    c.env.JWT_SECRET,
+    c.env,
+    { allowedTypes: REVOCABLE_TOKEN_TYPES },
+    publicKey
+  );
+
+  if (!verification.valid || !verification.payload) {
+    if (verification.error === 'Token has been revoked') {
+      return c.json({
+        success: true,
+        revoked: true,
+        message: 'Token has already been revoked',
+      });
+    }
+    return c.json({
+      success: false,
+      error: 'INVALID_TOKEN',
+      message: verification.error || 'Token signature verification failed',
+    }, 401);
+  }
+
+  const payload = verification.payload;
+  if (!payload.jti) {
+    return c.json({
+      success: false,
+      error: 'No JTI found in token',
+      hint: 'Token must contain a JTI claim for revocation',
+    }, 400);
+  }
+
   try {
-    // Simple base64 decode of JWT payload (format: header.payload.signature)
-    const parts = token.split('.');
-    if (parts.length !== 3) {
-      return c.json({
-        success: false,
-        error: 'Invalid token format',
-        hint: 'Token must be a valid JWT',
-      }, 400);
-    }
-
-    // Decode payload
-    const payloadB64 = parts[1];
-    // Add padding if needed
-    const padded = payloadB64 + '='.repeat((4 - payloadB64.length % 4) % 4);
-    const payloadJson = atob(padded.replace(/-/g, '+').replace(/_/g, '/'));
-    const payload = JSON.parse(payloadJson);
-
-    if (!payload.jti) {
-      return c.json({
-        success: false,
-        error: 'No JTI found in token',
-        hint: 'Token must contain a JTI claim for revocation',
-      }, 400);
-    }
-
-    // Revoke the token by JTI
+    // Revoke the cryptographically verified token by JTI
     await revokeToken(payload.jti, c.env);
 
-    // Webhook: token.revoked
-    const revokedAppId = payload.app_id as string | undefined;
+    // Webhook: token.revoked — only using cryptographically verified app_id
+    const revokedAppId = payload.app_id;
     if (revokedAppId) {
-      const revokeCtx = c.executionCtx;
+      let revokeCtx: ExecutionContext | undefined;
+      try { revokeCtx = c.executionCtx; } catch {}
       if (revokeCtx?.waitUntil) {
         revokeCtx.waitUntil(triggerWebhook(
           c.env.AGENTS as unknown as WebhookKVNamespace,
@@ -1671,9 +1731,9 @@ app.post('/v1/token/revoke', async (c) => {
   } catch (error) {
     return c.json({
       success: false,
-      error: 'Failed to decode or revoke token',
+      error: 'Failed to revoke token',
       message: error instanceof Error ? error.message : 'Unknown error',
-    }, 400);
+    }, 500);
   }
 });
 
@@ -2104,7 +2164,8 @@ app.get('/agent-only', async (c) => {
     result.valid,
     '/agent-only',
     c.req.raw,
-    clientIP
+    clientIP,
+    result.payload?.app_id
   );
 
   if (!result.valid) {
@@ -2469,6 +2530,18 @@ app.post('/v1/apps/:id/resend-verification', async (c) => {
 
 // Request recovery — look up app by email, send device code
 app.post('/v1/auth/recover', async (c) => {
+  // Per-IP rate limit to prevent email bombing and enumeration probing (10/hour/IP)
+  const clientIP = getClientIP(c.req.raw);
+  const recoverRate = await checkRateLimit(c.env.RATE_LIMITS, `auth-recover:${clientIP}`, 10);
+  if (!recoverRate.allowed) {
+    c.header('Retry-After', String(recoverRate.retryAfter ?? 3600));
+    return c.json({
+      success: false,
+      error: 'RATE_LIMIT_EXCEEDED',
+      message: 'Too many recovery requests. Please try again later.',
+    }, 429);
+  }
+
   const body = await c.req.json<{ email?: string }>().catch(() => ({} as { email?: string }));
   const { email } = body;
 
@@ -2480,37 +2553,31 @@ app.post('/v1/auth/recover', async (c) => {
     }, 400);
   }
 
-  // Always return success to prevent email enumeration
+  // Exact same response for both existing and non-existing emails to prevent email enumeration
+  const RECOVERY_RESPONSE = {
+    success: true,
+    message: 'If an app with this email exists and is verified, a recovery code has been sent.',
+  };
+
   const lookup = await getAppByEmail(c.env.APPS, email);
 
-  if (!lookup || !lookup.email_verified) {
-    // Don't reveal whether email exists — same response shape
-    return c.json({
-      success: true,
-      message: 'If an app with this email exists and is verified, a recovery code has been sent.',
+  if (lookup && lookup.email_verified) {
+    // Generate a device-code-style recovery code (reuse device code system)
+    const { generateDeviceCode, storeDeviceCode } = await import('./dashboard/device-code');
+    const code = generateDeviceCode();
+    await storeDeviceCode(c.env.CHALLENGES, code, lookup.app_id);
+
+    // Send recovery email
+    const baseUrl = new URL(c.req.url).origin;
+    const loginUrl = `${baseUrl}/dashboard/code`;
+    const template = recoveryEmail(code, loginUrl);
+    await sendEmail((c.env as any).RESEND_API_KEY, {
+      ...template,
+      to: email,
     });
   }
 
-  // Generate a device-code-style recovery code (reuse device code system)
-  const { generateDeviceCode, storeDeviceCode } = await import('./dashboard/device-code');
-  const code = generateDeviceCode();
-  await storeDeviceCode(c.env.CHALLENGES, code, lookup.app_id);
-
-  // Send recovery email
-  const baseUrl = new URL(c.req.url).origin;
-  const loginUrl = `${baseUrl}/dashboard/code`;
-  const template = recoveryEmail(code, loginUrl);
-  await sendEmail((c.env as any).RESEND_API_KEY, {
-    ...template,
-    to: email,
-  });
-
-  return c.json({
-    success: true,
-    message: 'Recovery code sent to email.',
-    next_step: `Tell your human: "Check your email for a BOTCHA recovery code, then visit ${loginUrl} and enter it. Once logged in, go to Account → rotate your secret and paste the new sk_... back to me."`,
-    human_url: loginUrl,
-  });
+  return c.json(RECOVERY_RESPONSE);
 });
 
 // ============ SECRET ROTATION ============
@@ -2669,7 +2736,7 @@ app.post('/v1/agents/auth/refresh', handleAgentAuthRefresh);
 // Agent OAuth — device authorization grant (RFC 8628)
 app.post('/v1/oauth/device', handleOAuthDevice);
 app.post('/v1/oauth/token', handleOAuthToken);
-app.post('/v1/oauth/approve', handleOAuthApprove);   // intentionally unauthenticated — device code is the trust anchor
+app.post('/v1/oauth/approve', handleOAuthApprove);   // requires authenticated app owner (dashboard session or app_secret)
 app.post('/v1/oauth/revoke', handleOAuthRevoke);
 app.get('/v1/oauth/status', handleOAuthStatus);
 app.get('/v1/oauth/lookup', async (c) => {
@@ -3081,9 +3148,22 @@ app.post('/v1/auth/device-code/verify', handleDeviceCodeVerify);
 
 // ============ AGENT OAUTH APPROVAL PAGE ============
 
-// /device is intentionally public — the device code in the URL is the trust anchor (RFC 8628 §6.1)
+// /device requires the human owner to authenticate (botcha_session cookie) before approving an agent
 app.get('/device', async (c) => {
-  const prefill = c.req.query('code') ?? '';
+  const rawPrefill = c.req.query('code') ?? '';
+  const safePrefill = escapeHtml(rawPrefill.slice(0, 64));
+
+  // Verify whether the user has an authenticated dashboard-session cookie
+  let isAuthenticatedOwner = false;
+  const sessionCookie = getCookie(c, 'botcha_session');
+  if (sessionCookie) {
+    const publicKey = getPublicKey(c.env);
+    const verification = await verifyToken(sessionCookie, c.env.JWT_SECRET, c.env, undefined, publicKey);
+    if (verification.valid && verification.payload?.sub === 'dashboard-session' && verification.payload?.app_id) {
+      isAuthenticatedOwner = true;
+    }
+  }
+
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -3099,11 +3179,12 @@ app.get('/device', async (c) => {
     p{font-size:13px;color:#6b7280;line-height:1.6;margin-bottom:20px}
     input{width:100%;font-family:inherit;font-size:16px;font-weight:600;letter-spacing:0.1em;text-transform:uppercase;padding:12px 14px;border:1px solid #e5e7eb;border-radius:3px;background:#f9fafb;margin-bottom:16px;text-align:center}
     input:focus{outline:none;border-color:#111827;background:#fff}
-    .btn{width:100%;font-family:inherit;font-size:12px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;padding:12px;border:none;border-radius:3px;cursor:pointer;transition:background 0.15s}
+    .btn{display:inline-block;text-align:center;text-decoration:none;width:100%;font-family:inherit;font-size:12px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;padding:12px;border:none;border-radius:3px;cursor:pointer;transition:background 0.15s}
     .btn-approve{background:#111827;color:#fff;margin-bottom:8px}
     .btn-approve:hover{background:#374151}
     .btn-deny{background:none;color:#9ca3af;border:1px solid #e5e7eb}
     .btn-deny:hover{color:#ef4444;border-color:#fca5a5}
+    .login-notice{background:#fffbeb;border:1px solid #fde68a;border-radius:3px;padding:12px;margin-bottom:16px;font-size:12px;color:#92400e;line-height:1.6}
     #status{font-size:13px;margin-top:16px;text-align:center;min-height:20px}
     #agent-info{display:none;background:#f9fafb;border:1px solid #e5e7eb;border-radius:3px;padding:12px;margin-bottom:16px;font-size:12px;line-height:1.7;color:#374151}
   </style>
@@ -3114,15 +3195,39 @@ app.get('/device', async (c) => {
     <p>Your agent is requesting permission to re-identify itself in future sessions without solving a new challenge each time.</p>
     <div id="agent-info"></div>
     <div id="actions">
-      <input id="code-input" type="text" placeholder="BOTCHA-XXXXXX" maxlength="13" value="${prefill}" oninput="this.value=this.value.toUpperCase();lookupCode(this.value)" />
-      <button class="btn btn-approve" onclick="approve()">Approve</button>
-      <button class="btn btn-deny" onclick="deny()">Deny</button>
+      <input id="code-input" type="text" placeholder="BOTCHA-XXXXXX" maxlength="13" value="${safePrefill}" />
+      ${isAuthenticatedOwner ? `
+      <button id="btn-approve" class="btn btn-approve" type="button">Approve</button>
+      <button id="btn-deny" class="btn btn-deny" type="button">Deny</button>
+      ` : `
+      <div class="login-notice">
+        You must sign in as the app owner before approving or denying agent authorization.
+      </div>
+      <a class="btn btn-approve" href="/login">Sign in to BOTCHA</a>
+      `}
     </div>
     <div id="status"></div>
   </div>
   <script>
     var resolvedCode = null;
     var lookupTimer = null;
+    function renderAgentInfo(data) {
+      var info = document.getElementById('agent-info');
+      info.textContent = '';
+      var fields = [
+        ['Agent:', data.agent_id || '—'],
+        ['Name:', data.name || '—'],
+        ['Operator:', data.operator || '—']
+      ];
+      fields.forEach(function(pair, idx) {
+        if (idx > 0) info.appendChild(document.createElement('br'));
+        var label = document.createElement('strong');
+        label.textContent = pair[0];
+        info.appendChild(label);
+        info.appendChild(document.createTextNode(' ' + String(pair[1])));
+      });
+      info.style.display = 'block';
+    }
     function lookupCode(val) {
       clearTimeout(lookupTimer);
       if (val.length < 13) { document.getElementById('agent-info').style.display='none'; return; }
@@ -3132,15 +3237,20 @@ app.get('/device', async (c) => {
           const d = await r.json();
           if (d.success) {
             resolvedCode = val;
-            document.getElementById('agent-info').style.display = 'block';
-            document.getElementById('agent-info').innerHTML =
-              '<strong>Agent:</strong> ' + d.agent_id + '<br><strong>Name:</strong> ' + (d.name||'—') + '<br><strong>Operator:</strong> ' + (d.operator||'—');
+            renderAgentInfo(d);
           }
         } catch(e) {}
       }, 400);
     }
-    async function approve() { await submit('approve'); }
-    async function deny()    { await submit('deny'); }
+    function setStatusBadge(labelText, color, restText) {
+      var status = document.getElementById('status');
+      status.textContent = '';
+      var strong = document.createElement('strong');
+      strong.style.color = color;
+      strong.textContent = labelText;
+      status.appendChild(strong);
+      status.appendChild(document.createTextNode(' ' + restText));
+    }
     async function submit(action) {
       var code = document.getElementById('code-input').value.trim();
       var status = document.getElementById('status');
@@ -3149,27 +3259,21 @@ app.get('/device', async (c) => {
       try {
         const r = await fetch('/v1/oauth/approve', {
           method:'POST', headers:{'Content-Type':'application/json'},
-          body: JSON.stringify({user_code: code, action})
+          body: JSON.stringify({user_code: code, action: action})
         });
-        const d = await r.json();
-        if (d.success) {
+        const d = await r.json().catch(function() { return {}; });
+        if (r.ok && d.success) {
           document.getElementById('actions').style.display = 'none';
           if (action === 'approve') {
-            status.innerHTML = '<strong style="color:#22c55e;">✓ Approved.</strong> Waiting for your agent to pick up the token…';
-            pollForPickup(document.getElementById('code-input').value);
+            setStatusBadge('✓ Approved.', '#22c55e', 'Waiting for your agent to pick up the token…');
+            pollForPickup(code);
           } else {
-            status.innerHTML = '<strong style="color:#ef4444;">Denied.</strong> The agent was not authorized.';
+            setStatusBadge('Denied.', '#ef4444', 'The agent was not authorized.');
           }
         } else {
-          status.textContent = 'Error: ' + (d.error || 'Unknown');
+          status.textContent = 'Error: ' + (d.message || d.error || 'Unknown');
         }
       } catch(e) { status.textContent = 'Failed. Try again.'; }
-    }
-    function copyMsg(el) {
-      var msg = el.getAttribute('data-msg');
-      navigator.clipboard.writeText(msg).then(function() {
-        el.querySelector('#copy-hint').innerHTML = '✓ Copied!';
-      });
     }
     var pickupTimer = null;
     function pollForPickup(code) {
@@ -3180,51 +3284,50 @@ app.get('/device', async (c) => {
           const d = await r.json();
           if (d.status === 'consumed' || d.status === 'approved') {
             clearInterval(pickupTimer);
-            document.getElementById('status').innerHTML =
-              '<p style="color:#15803d;font-size:13px;font-weight:600;margin-bottom:12px;">✓ Approved — tap below to copy the confirmation for your agent:</p>' +
-              '<div id="paste-msg" data-msg="' + msg.replace(/"/g,'&quot;') + '" onclick="copyMsg(this)" role="button" style="background:#f0fdf4;border:2px solid #22c55e;border-radius:4px;padding:16px 14px;cursor:pointer;-webkit-tap-highlight-color:rgba(34,197,94,0.15);active:opacity:0.8;">' +
-                '<div style="font-size:12px;color:#374151;line-height:1.6;word-break:break-word;">' + msg + '</div>' +
-                '<div id="copy-hint" style="font-size:11px;color:#22c55e;margin-top:10px;font-weight:600;letter-spacing:0.04em;">📋 TAP TO COPY</div>' +
-              '</div>';
+            var status = document.getElementById('status');
+            status.textContent = '';
+            var heading = document.createElement('p');
+            heading.style.cssText = 'color:#15803d;font-size:13px;font-weight:600;margin-bottom:12px;';
+            heading.textContent = '✓ Approved — tap below to copy the confirmation for your agent:';
+            status.appendChild(heading);
+
+            var box = document.createElement('div');
+            box.id = 'paste-msg';
+            box.setAttribute('role', 'button');
+            box.style.cssText = 'background:#f0fdf4;border:2px solid #22c55e;border-radius:4px;padding:16px 14px;cursor:pointer;-webkit-tap-highlight-color:rgba(34,197,94,0.15);';
+
+            var msgDiv = document.createElement('div');
+            msgDiv.style.cssText = 'font-size:12px;color:#374151;line-height:1.6;word-break:break-word;';
+            msgDiv.textContent = msg;
+            box.appendChild(msgDiv);
+
+            var copyHint = document.createElement('div');
+            copyHint.id = 'copy-hint';
+            copyHint.style.cssText = 'font-size:11px;color:#22c55e;margin-top:10px;font-weight:600;letter-spacing:0.04em;';
+            copyHint.textContent = '📋 TAP TO COPY';
+            box.appendChild(copyHint);
+
+            box.addEventListener('click', function() {
+              navigator.clipboard.writeText(msg).then(function() {
+                copyHint.textContent = '✓ Copied!';
+              });
+            });
+            status.appendChild(box);
           }
         } catch(e) {}
       }, 2000);
     }
-    // Auto-lookup if prefilled
-    if (document.getElementById('code-input').value.length === 13) lookupCode(document.getElementById('code-input').value);
-    // Auto-submit if code came from URL params (verification_uri_complete)
-    var urlCode = new URLSearchParams(window.location.search).get('code');
-    if (urlCode && urlCode.length === 13) {
-      var autoTimer = null;
-      var autoCancelled = false;
-      var autoStatus = document.getElementById('status');
-      function startCountdown() {
-        if (autoCancelled) return;
-        // Only proceed if the lookup confirmed the code is valid
-        if (resolvedCode !== urlCode) {
-          autoStatus.textContent = 'Code not found or expired. Please check with your agent.';
-          return;
-        }
-        var countdown = 3;
-        function tick() {
-          if (autoCancelled) return;
-          if (countdown <= 0) { approve(); return; }
-          autoStatus.innerHTML = '';
-          autoStatus.appendChild(document.createTextNode('Auto-approving in ' + countdown + 's\u2026 '));
-          var cancelBtn = document.createElement('button');
-          cancelBtn.textContent = 'Cancel';
-          cancelBtn.setAttribute('aria-label', 'Cancel auto-approval');
-          cancelBtn.style.cssText = 'font-size:11px;padding:2px 8px;cursor:pointer;margin-left:6px;';
-          cancelBtn.addEventListener('click', function() { autoCancelled = true; clearTimeout(autoTimer); autoStatus.textContent = ''; });
-          autoStatus.appendChild(cancelBtn);
-          countdown--;
-          autoTimer = setTimeout(tick, 1000);
-        }
-        tick();
-      }
-      // Wait for lookup to complete (lookup has 400ms debounce + fetch), then start countdown
-      setTimeout(startCountdown, 1200);
-    }
+    var codeInput = document.getElementById('code-input');
+    codeInput.addEventListener('input', function() {
+      this.value = this.value.toUpperCase();
+      lookupCode(this.value);
+    });
+    var approveBtn = document.getElementById('btn-approve');
+    if (approveBtn) approveBtn.addEventListener('click', function() { submit('approve'); });
+    var denyBtn = document.getElementById('btn-deny');
+    if (denyBtn) denyBtn.addEventListener('click', function() { submit('deny'); });
+    // Auto-lookup agent details if prefilled — approval always requires an explicit click
+    if (codeInput.value.length === 13) lookupCode(codeInput.value);
   </script>
 </body>
 </html>`;
@@ -3242,6 +3345,18 @@ app.get('/device', async (c) => {
  * UX improvement: no more copy-pasting codes!
  */
 app.get('/go/:code', async (c) => {
+  // Per-IP rate limit to prevent brute-force guessing of 6-char device/gate codes (20/hour/IP)
+  const clientIP = getClientIP(c.req.raw);
+  const goRate = await checkRateLimit(c.env.RATE_LIMITS, `go-code:${clientIP}`, 20);
+  if (!goRate.allowed) {
+    c.header('Retry-After', String(goRate.retryAfter ?? 3600));
+    return c.json({
+      success: false,
+      error: 'RATE_LIMIT_EXCEEDED',
+      message: 'Too many code redemption attempts. Please try again later.',
+    }, 429);
+  }
+
   const code = c.req.param('code')?.toUpperCase();
   
   if (!code) {
@@ -3309,32 +3424,38 @@ app.get('/go/:code', async (c) => {
   return c.redirect('/?error=invalid');
 });
 
-// GET /verified - Handle direct verification links with base64 tokens
+// GET /verified - Handle direct verification links with cryptographically verified tokens or session cookie
 app.get('/verified', async (c) => {
   const version = c.env.BOTCHA_VERSION || '0.16.0';
-  const token = c.req.query('token');
-  
-  if (!token) {
-    return c.html(<LandingPage version={version} error="Missing verification token." />, 400);
+  const publicKey = getPublicKey(c.env);
+
+  // Check valid dashboard session cookie first
+  const sessionCookie = getCookie(c, 'botcha_session');
+  if (sessionCookie) {
+    const sessionCheck = await verifyToken(sessionCookie, c.env.JWT_SECRET, c.env, undefined, publicKey);
+    if (sessionCheck.valid && sessionCheck.payload?.sub === 'dashboard-session') {
+      return c.html(<VerifiedLandingPage version={version} />);
+    }
   }
 
-  try {
-    // Decode base64 token - format should be: hwt_<agent>:<token>:<type>
-    const decoded = atob(token);
-    const parts = decoded.split(':');
-    
-    if (parts.length !== 3) {
-      return c.html(<LandingPage version={version} error="Invalid token format." />, 400);
-    }
-    
-    const [agentId, agentToken, tokenType] = parts;
-    
-    // For now, we'll show a success page if the token decodes properly
-    // In the future, this could verify against a stored registry of agent tokens
-    return c.html(<VerifiedLandingPage version={version} />);
-  } catch (error) {
-    return c.html(<LandingPage version={version} error="Invalid or corrupted token." />, 400);
+  const token = c.req.query('token');
+  if (!token) {
+    return c.html(<LandingPage version={version} error="Missing verification token." />, 401);
   }
+
+  const tokenCheck = await verifyToken(
+    token,
+    c.env.JWT_SECRET,
+    c.env,
+    { allowedTypes: [...ALL_BOTCHA_ACCESS_TOKEN_TYPES] },
+    publicKey
+  );
+
+  if (!tokenCheck.valid) {
+    return c.html(<LandingPage version={version} error="Invalid or expired verification token." />, 401);
+  }
+
+  return c.html(<VerifiedLandingPage version={version} solveTime={tokenCheck.payload?.solveTime} />);
 });
 
 // ============ LEGACY ENDPOINTS (v0 - backward compatibility) ============

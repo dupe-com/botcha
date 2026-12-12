@@ -13,6 +13,7 @@
  *   blobs[5] = clientIP
  *   blobs[6] = country
  *   blobs[7] = errorType
+ *   blobs[8] = appId       (blob9 in SQL — multi-tenant isolation key)
  *   doubles[0] = solveTimeMs
  *   doubles[1] = responseTimeMs
  *   indexes[0] = eventType
@@ -207,7 +208,21 @@ function escapeHtml(str: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const SAFE_APP_ID_PATTERN = /^app_[a-zA-Z0-9_-]+$/;
+
+/**
+ * Strictly validate appId before interpolating into Analytics Engine SQL
+ * to prevent SQL injection and enforce multi-tenant isolation.
+ */
+export function validateTenantAppId(appId: string): string | null {
+  if (typeof appId !== 'string' || !SAFE_APP_ID_PATTERN.test(appId)) {
+    return null;
+  }
+  return appId;
 }
 
 // ============ API ENDPOINT HANDLERS ============
@@ -217,6 +232,11 @@ function escapeHtml(str: string): string {
  * Returns HTML fragment with key stats: total challenges, verifications, success rate, avg solve time
  */
 export async function handleOverview(c: Context<DashboardEnv>, appId: string) {
+  const safeAppId = validateTenantAppId(appId);
+  if (!safeAppId) {
+    return c.html(renderError('Invalid app identifier'), 400);
+  }
+
   const period = parsePeriod(c.req.query('period'));
   const interval = periodToInterval(period);
   const accountId = c.env.CF_ACCOUNT_ID;
@@ -239,6 +259,7 @@ export async function handleOverview(c: Context<DashboardEnv>, appId: string) {
       avg(double2) as avg_response_time_ms
     FROM botcha
     WHERE timestamp >= now() - INTERVAL ${interval}
+      AND blob9 = '${safeAppId}'
     FORMAT JSON
   `;
 
@@ -283,6 +304,11 @@ export async function handleOverview(c: Context<DashboardEnv>, appId: string) {
  * Returns HTML fragment with time-bucketed event volume
  */
 export async function handleVolume(c: Context<DashboardEnv>, appId: string) {
+  const safeAppId = validateTenantAppId(appId);
+  if (!safeAppId) {
+    return c.html(renderError('Invalid app identifier'), 400);
+  }
+
   const period = parsePeriod(c.req.query('period'));
   const interval = periodToInterval(period);
   const accountId = c.env.CF_ACCOUNT_ID;
@@ -304,6 +330,7 @@ export async function handleVolume(c: Context<DashboardEnv>, appId: string) {
       countIf(blob1 = 'challenge_verified' AND blob4 = 'failure') as verified_fail
     FROM botcha
     WHERE timestamp >= now() - INTERVAL ${interval}
+      AND blob9 = '${safeAppId}'
     GROUP BY time_bucket
     ORDER BY time_bucket ASC
     FORMAT JSON
@@ -337,6 +364,11 @@ export async function handleVolume(c: Context<DashboardEnv>, appId: string) {
  * Returns HTML fragment with challenge type breakdown
  */
 export async function handleTypes(c: Context<DashboardEnv>, appId: string) {
+  const safeAppId = validateTenantAppId(appId);
+  if (!safeAppId) {
+    return c.html(renderError('Invalid app identifier'), 400);
+  }
+
   const period = parsePeriod(c.req.query('period'));
   const interval = periodToInterval(period);
   const accountId = c.env.CF_ACCOUNT_ID;
@@ -354,6 +386,7 @@ export async function handleTypes(c: Context<DashboardEnv>, appId: string) {
       countIf(blob4 = 'failure') as failures
     FROM botcha
     WHERE timestamp >= now() - INTERVAL ${interval}
+      AND blob9 = '${safeAppId}'
       AND blob1 IN ('challenge_generated', 'challenge_verified')
       AND blob2 != ''
     GROUP BY challenge_type
@@ -389,6 +422,11 @@ export async function handleTypes(c: Context<DashboardEnv>, appId: string) {
  * Returns HTML fragment with performance metrics (solve times, response times)
  */
 export async function handlePerformance(c: Context<DashboardEnv>, appId: string) {
+  const safeAppId = validateTenantAppId(appId);
+  if (!safeAppId) {
+    return c.html(renderError('Invalid app identifier'), 400);
+  }
+
   const period = parsePeriod(c.req.query('period'));
   const interval = periodToInterval(period);
   const accountId = c.env.CF_ACCOUNT_ID;
@@ -408,6 +446,7 @@ export async function handlePerformance(c: Context<DashboardEnv>, appId: string)
       avg(double2) as avg_response_ms
     FROM botcha
     WHERE timestamp >= now() - INTERVAL ${interval}
+      AND blob9 = '${safeAppId}'
       AND blob1 = 'challenge_verified'
       AND blob4 = 'success'
       AND blob2 != ''
@@ -468,6 +507,11 @@ export async function handlePerformance(c: Context<DashboardEnv>, appId: string)
  * Returns HTML fragment with error breakdown
  */
 export async function handleErrors(c: Context<DashboardEnv>, appId: string) {
+  const safeAppId = validateTenantAppId(appId);
+  if (!safeAppId) {
+    return c.html(renderError('Invalid app identifier'), 400);
+  }
+
   const period = parsePeriod(c.req.query('period'));
   const interval = periodToInterval(period);
   const accountId = c.env.CF_ACCOUNT_ID;
@@ -483,6 +527,7 @@ export async function handleErrors(c: Context<DashboardEnv>, appId: string) {
       count() as total
     FROM botcha
     WHERE timestamp >= now() - INTERVAL ${interval}
+      AND blob9 = '${safeAppId}'
       AND blob1 IN ('error', 'rate_limit_exceeded', 'auth_failure')
     GROUP BY event_type
     ORDER BY total DESC
@@ -520,6 +565,11 @@ export async function handleErrors(c: Context<DashboardEnv>, appId: string) {
  * Returns HTML fragment with geographic distribution
  */
 export async function handleGeo(c: Context<DashboardEnv>, appId: string) {
+  const safeAppId = validateTenantAppId(appId);
+  if (!safeAppId) {
+    return c.html(renderError('Invalid app identifier'), 400);
+  }
+
   const period = parsePeriod(c.req.query('period'));
   const interval = periodToInterval(period);
   const accountId = c.env.CF_ACCOUNT_ID;
@@ -535,6 +585,7 @@ export async function handleGeo(c: Context<DashboardEnv>, appId: string) {
       count() as total
     FROM botcha
     WHERE timestamp >= now() - INTERVAL ${interval}
+      AND blob9 = '${safeAppId}'
       AND blob7 != '' AND blob7 != 'unknown'
     GROUP BY country
     ORDER BY total DESC
